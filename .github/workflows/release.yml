@@ -3,7 +3,7 @@ name: "Release"
 # Needs: secrets SIGNING_CERT_P12 and SIGNING_CERT_PASSWORD (base64 .p12 of the
 # "Apple Development" certificate, with the Apple WWDR G3 intermediate), repository variable
 # EXPECTED_TEAM_ID (its Apple Team ID, 10 characters), secret VIRUSTOTAL_API_KEY (the scan is skipped without it) and
-# secret HOMEBREW_TAP_TOKEN (fine-grained, Contents + Pull requests write on homebrew-tap only).
+# secret HOMEBREW_TAP_TOKEN (fine-grained, Contents + Pull requests write on QaraLabs/homebrew-tap only).
 #
 # A new MARKETING_VERSION merged to main (or a v* tag) builds, attests, scans and
 # publishes a GitHub release, then updates the Homebrew cask through an auto-merged PR.
@@ -260,7 +260,7 @@ jobs:
           DMG: ${{ steps.build.outputs.dmg }}
           SHA256: ${{ steps.build.outputs.sha256 }}
           VT_LINK: ${{ steps.virustotal.outputs.link }}
-          TAP: romanvassilchenko/tap
+          TAP: qaralabs/tap
           ATTESTED: ${{ steps.attest.outcome == 'success' }}
         run: |
           RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -308,8 +308,8 @@ jobs:
         if: env.RELEASE == 'true' && !contains(env.TAG, '-')
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAP_REPO: RomanVassilchenko/homebrew-tap
-          TAP: romanvassilchenko/tap
+          TAP_REPO: QaraLabs/homebrew-tap
+          TAP: qaralabs/tap
           VERSION: ${{ steps.build.outputs.version }}
           SHA256: ${{ steps.build.outputs.sha256 }}
           HOMEBREW_NO_AUTO_UPDATE: "1"

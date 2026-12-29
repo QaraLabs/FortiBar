@@ -84,7 +84,7 @@
 ## v1.5.1
 
 ### Added
-- Homebrew install: `brew trust romanvassilchenko/tap && brew install --cask romanvassilchenko/tap/fortibar`. The cask installs openfortivpn, links the `fortibar` command, and is updated automatically with every release. `brew uninstall --zap` also removes the sudo rule, settings and logs; upgrades keep them
+- Homebrew install: `brew trust qaralabs/tap && brew install --cask qaralabs/tap/fortibar`. The cask installs openfortivpn, links the `fortibar` command, and is updated automatically with every release. `brew uninstall --zap` also removes the sudo rule, settings and logs; upgrades keep them
 
 ## v1.5.0
 

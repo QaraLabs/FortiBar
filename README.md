@@ -13,7 +13,7 @@
 >
 > See [Attribution](#attribution) and [Upgrading from OpenFortiMac](#upgrading-from-openfortimac).
 
-Connect with one click from the menu bar, run several tunnels side by side, reconnect automatically when one drops. Passwords are stored in the macOS Keychain. Website: [romanvassilchenko.github.io/FortiBar](https://romanvassilchenko.github.io/FortiBar/).
+Connect with one click from the menu bar, run several tunnels side by side, reconnect automatically when one drops. Passwords are stored in the macOS Keychain. Website: [qaralabs.github.io/FortiBar](https://qaralabs.github.io/FortiBar/).
 
 <img src="docs/assets/fortibar-panel-demo.gif" width="356" alt="Click the FortiBar menu bar icon, then Connect on a server: the panel shows Connecting and then Connected with the tunnel IP">
 
@@ -28,16 +28,16 @@ Connect with one click from the menu bar, run several tunnels side by side, reco
 ### Homebrew (recommended)
 
 ```bash
-brew trust romanvassilchenko/tap
-brew install --cask romanvassilchenko/tap/fortibar
+brew trust qaralabs/tap
+brew install --cask qaralabs/tap/fortibar
 ```
 
-This installs FortiBar and [openfortivpn](https://formulae.brew.sh/formula/openfortivpn) from the [romanvassilchenko/homebrew-tap](https://github.com/RomanVassilchenko/homebrew-tap) tap and links the `fortibar` command. Homebrew asks you to trust third-party taps once, which is what the first line does. Update with `brew upgrade --cask fortibar`: Homebrew quits FortiBar (closing its tunnels) and opens the new version; servers with **Connect at launch** come back on their own.
+This installs FortiBar and [openfortivpn](https://formulae.brew.sh/formula/openfortivpn) from the [QaraLabs/homebrew-tap](https://github.com/QaraLabs/homebrew-tap) tap and links the `fortibar` command. Homebrew asks you to trust third-party taps once, which is what the first line does. Update with `brew upgrade --cask fortibar`: Homebrew quits FortiBar (closing its tunnels) and opens the new version; servers with **Connect at launch** come back on their own.
 
 ### Download
 
 1. Install openfortivpn: `brew install openfortivpn`
-2. Download the latest `.dmg` from [Releases](https://github.com/RomanVassilchenko/FortiBar/releases/latest), open it and drag **FortiBar** to Applications.
+2. Download the latest `.dmg` from [Releases](https://github.com/QaraLabs/FortiBar/releases/latest), open it and drag **FortiBar** to Applications.
 
 ### Build it yourself
 
@@ -45,7 +45,7 @@ Requires Xcode 26 or later.
 
 ```bash
 brew install openfortivpn
-git clone https://github.com/RomanVassilchenko/FortiBar.git
+git clone https://github.com/QaraLabs/FortiBar.git
 cd FortiBar
 ./build_dmg.sh        # produces FortiBar_vX.Y.Z.dmg
 ```
@@ -215,9 +215,9 @@ Then delete `/Applications/OpenFortiMac.app`.
 
 ## Releasing
 
-Bump `MARKETING_VERSION` in Xcode and add a `## vX.Y.Z` section to `CHANGELOG.md`. When `main` gets a version that has no tag yet, the [Release workflow](.github/workflows/release.yml) runs `./build_dmg.sh` to build a universal DMG signed with the "Apple Development" certificate, attests the build provenance, scans it on VirusTotal and publishes the `vX.Y.Z` release with the changelog section as notes, then updates the cask in [homebrew-tap](https://github.com/RomanVassilchenko/homebrew-tap) through a pull request that it merges once `brew style` and `brew audit` pass. Pushing a tag with a suffix (`v1.4.0-rc.1`) publishes a pre-release and skips Homebrew; pull requests only build the DMG.
+Bump `MARKETING_VERSION` in Xcode and add a `## vX.Y.Z` section to `CHANGELOG.md`. When `main` gets a version that has no tag yet, the [Release workflow](.github/workflows/release.yml) runs `./build_dmg.sh` to build a universal DMG signed with the "Apple Development" certificate, attests the build provenance, scans it on VirusTotal and publishes the `vX.Y.Z` release with the changelog section as notes, then updates the cask in [homebrew-tap](https://github.com/QaraLabs/homebrew-tap) through a pull request that it merges once `brew style` and `brew audit` pass. Pushing a tag with a suffix (`v1.4.0-rc.1`) publishes a pre-release and skips Homebrew; pull requests only build the DMG.
 
-Repository secrets: `SIGNING_CERT_P12`, `SIGNING_CERT_PASSWORD`, `VIRUSTOTAL_API_KEY`, `HOMEBREW_TAP_TOKEN` (fine-grained token with Contents and Pull requests write access to `homebrew-tap` only); variable `EXPECTED_TEAM_ID` (the Team ID of the signing certificate). Keep a backup of the `.p12` (`.signing/` in the main checkout, gitignored). The Apple Development certificate expires after a year: create a new one in Xcode, export it with the Apple WWDR G3 certificate and update the secrets. The Team ID stays the same, so Keychain access survives.
+Repository secrets: `SIGNING_CERT_P12`, `SIGNING_CERT_PASSWORD`, `VIRUSTOTAL_API_KEY`, `HOMEBREW_TAP_TOKEN` (fine-grained token with Contents and Pull requests write access to `QaraLabs/homebrew-tap` only); variable `EXPECTED_TEAM_ID` (the Team ID of the signing certificate). Keep a backup of the `.p12` (`.signing/` in the main checkout, gitignored). The Apple Development certificate expires after a year: create a new one in Xcode, export it with the Apple WWDR G3 certificate and update the secrets. The Team ID stays the same, so Keychain access survives.
 
 Tests: `xcodebuild test -project FortiBar.xcodeproj -scheme FortiBar -destination 'platform=macOS'`. The demo GIF is generated with `python3 scripts/make_panel_demo.py` (needs ffmpeg).
 
