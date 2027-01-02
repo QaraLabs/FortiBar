@@ -30,8 +30,14 @@ test "the far end of a link and its address are read from a message" {
 
 test "loopback answers a ping" {
     provide { Kernel, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess } {
-        assert ping("127.0.0.1", .Some(if std.os.target() is .MacOs { "lo0" } else { "lo" })) is .Some(_)
-        assert ping("127.0.0.1", .Some("ppp999")) is .None
+        // Windows ping.exe uses the routing table, without a Unix interface name.
+        if std.os.target() is .Windows {
+            assert ping("127.0.0.1", .None) is .Some(_)
+            assert ping("127.0.0.1", .Some("ppp999")) is .Some(_)
+        } else {
+            assert ping("127.0.0.1", .Some(if std.os.target() is .MacOs { "lo0" } else { "lo" })) is .Some(_)
+            assert ping("127.0.0.1", .Some("ppp999")) is .None
+        }
         assert ping("-f", .None) is .None
     }
 }

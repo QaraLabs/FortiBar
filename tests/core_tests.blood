@@ -1,6 +1,7 @@
 /// The same expectations as the Swift app's unit tests.
 namespace fortibar
 
+const OPENCONNECT_PIN: str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 const DIGEST: str = "2d5a1b9e0f3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
 
 pub fn sample_server(id: str) -> Server {
@@ -67,7 +68,10 @@ test "profiles that could add options are refused" {
     bad = s.clone()
     bad.trusted_cert = .Some("not-hex")
     assert bad.problem(.None) is .Some(_)
-    bad.trusted_cert = .Some(DIGEST)
+    let windows = std.os.target() is .Windows
+    bad.trusted_cert = .Some(if windows { DIGEST } else { OPENCONNECT_PIN })
+    assert bad.problem(.None) is .Some(_)
+    bad.trusted_cert = .Some(if windows { OPENCONNECT_PIN } else { DIGEST })
     assert bad.problem(.None) is .None
     bad.health_check_host = .Some("-f")
     assert bad.problem(.None) is .Some(_)
@@ -188,7 +192,7 @@ test "Windows' tools, in any language" {
 }
 
 test "openconnect's words" {
-    let pin = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    let pin = OPENCONNECT_PIN
     assert wants_certificate("Certificate from VPN server \"vpn.example.com\" failed verification.")
     assert certificate_digest("    --servercert $pin") == .Some(pin.clone())
     assert certificate_digest("    --servercert pin-sha256:short") is .None
