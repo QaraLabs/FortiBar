@@ -1,0 +1,162 @@
+/// Passwords, where each system keeps them: the login Keychain on a Mac, the Credential Manager on
+/// Windows, and the desktop's keyring on Linux.
+///
+/// On a Mac all of them live in one item, a JSON object from server id to password, which the Swift app
+/// shares: macOS asks about access per item, so that's one question.
+namespace fortibar
+
+pub shareable service Vault {
+    /// The saved password, or an empty text.
+    fn read(id: str) -> str
+    /// Answers whether it was saved.
+    fn save(id: str, password: str) -> bool
+    fn forget(id: str)
+    /// Those of `ids` that have a password.
+    fn known(ids: Vec<str>) -> Vec<str>
+}
+
+pub enum Loaded { Found { all: Map<str, str> }, Missing, Failed { status: i32 } }
+
+priv const SERVICE: str = "com.romanvassilchenko.FortiBar.vpn"
+priv const ACCOUNT: str = "all-passwords"
+
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+/// Keychain calls, and the Foundation objects they take. CF and NS dictionaries are the same thing.
+@target(os: "macos")
+pub shareable extern service Keys {
+    priv fn find(query: Obj, mut result: u64) -> i32 = "SecItemCopyMatching"
+    priv fn add(item: Obj, result: u64) -> i32 = "SecItemAdd"
+    priv fn change(query: Obj, to: Obj) -> i32 = "SecItemUpdate"
+    priv fn remove(query: Obj) -> i32 = "SecItemDelete"
+    priv fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    priv fn pool_pop(pool: Obj) = "objc_autoreleasePoolPop"
+    priv fn release(o: Obj) = "objc_release"
+    @objc_class("NSMutableDictionary") priv fn table_class() -> Obj
+    @objc("dictionary") priv fn table(c: Obj) -> Obj
+    @objc("setObject:forKey:") priv fn put(table: Obj, value: Obj, key: Obj)
+    @objc_class("NSString") priv fn string_class() -> Obj
+    @objc("stringWithUTF8String:") priv fn string(c: Obj, s: std.ffi.CStr) -> Obj
+    @objc_class("NSNumber") priv fn number_class() -> Obj
+    @objc("numberWithBool:") priv fn yes(c: Obj, on: bool) -> Obj
+    @objc_class("NSData") priv fn data_class() -> Obj
+    @objc("dataWithBytes:length:") priv fn data(c: Obj, @ptr bytes: [u8], len: u64) -> Obj
+    @objc("length") priv fn length(data: Obj) -> u64
+    @objc("getBytes:length:") priv fn read(data: Obj, @ptr mut into: [u8], len: u64)
+}
+
+priv fn words(s: str) -> Obj needs { Keys } {
+    provide { std.mem.Arena } { Keys.string(Keys.string_class(), std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => c"" }) }
+}
+
+/// The values of kSecClass and its kind, which are stored in keychains and so never change.
+priv fn item(service: str) -> Obj needs { Keys } {
+    let q = Keys.table(Keys.table_class())
+    Keys.put(q, words("genp"), words("class"))
+    Keys.put(q, words(service), words("svce"))
+    Keys.put(q, words(ACCOUNT), words("acct"))
+    q
+}
+
+pub fn load_from(service: str) -> Loaded needs { Keys } {
+    let pool = Keys.pool_push()
+    defer Keys.pool_pop(pool)
+    let q = item(service)
+    Keys.put(q, Keys.yes(Keys.number_class(), true), words("r_Data"))
+    let raw: u64 = 0
+    let status = Keys.find(q, mut raw)
+    if status == -25300 { return .Missing }
+    if status != 0 || raw == 0 { return .Failed { status } }
+    let data = Obj { raw }
+    defer Keys.release(data)
+    let n = Keys.length(data)
+    let bytes: Vec<u8> = Vec.filled(n, 0)
+    Keys.read(data, mut bytes.items.slice_mut(0, n), n)
+    defer bytes.zeroize()
+    let all = std.json.decode_bytes<Map<str, str>>(bytes.view_of()) catch { std.json.Bad { .. } => return .Failed { status: -26275 } }
+    .Found { all }
+}
+
+pub fn store_in(service: str, all: Map<str, str>, exists: bool) -> bool needs { Keys } {
+    let pool = Keys.pool_push()
+    defer Keys.pool_pop(pool)
+    let text = std.json.encode(all)
+    defer text.zeroize()
+    let bytes = std.bytes.of_str(text)
+    defer bytes.zeroize()
+    let data = Keys.data(Keys.data_class(), bytes.view_of(), bytes.len())
+    let q = item(service)
+    if !exists { Keys.put(q, data, words("v_Data")); return Keys.add(q, 0) == 0 }
+    let to = Keys.table(Keys.table_class())
+    Keys.put(to, data, words("v_Data"))
+    Keys.change(q, to) == 0
+}
+
+pub fn remove_all(service: str) needs { Keys } {
+    let pool = Keys.pool_push()
+    defer Keys.pool_pop(pool)
+    let _ = Keys.remove(item(service))
+}
+
+/// Never replaces what could not be read, because the other passwords are in there too.
+pub fn change_in(service: str, change: (mut Map<str, str>) -> ()) -> bool needs { Keys } {
+    match load_from(service) {
+        .Found { all } => { let next = all.clone(); change(mut next); store_in(service, next, true) }
+        .Missing => { let next: Map<str, str> = Map.new(); change(mut next); next.is_empty() || store_in(service, next, false) }
+        .Failed { .. } => false
+    }
+}
+
+/// On Windows and Linux the program runs itself for this: the way to their keyrings belongs to a main
+/// thread, and passwords are needed on others.
+pub layer SystemVault: Vault needs { Keys, std.sys.Process } {
+    fn read(id: str) -> str {
+        if std.os.target() is .MacOs { return if load_from(SERVICE) is .Found { all } { all.get_cloned(id) ?? "" } else { "" } }
+        let r = ask_keyring("read", id, "")
+        if r.code == 0 { r.out.clone() } else { "" }
+    }
+    fn save(id: str, password: str) -> bool {
+        if std.os.target() is .MacOs { return change_in(SERVICE) { mut all => all.insert(id.clone(), password.clone()) } }
+        ask_keyring("save", id, password).code == 0
+    }
+    fn forget(id: str) {
+        if std.os.target() is .MacOs { let _ = change_in(SERVICE) { mut all => { let _ = all.remove(id) } } } else { let _ = ask_keyring("forget", id, "") }
+    }
+    fn known(ids: Vec<str>) -> Vec<str> {
+        if std.os.target() is .MacOs {
+            return if load_from(SERVICE) is .Found { all } { ids.filter { id => !(all.get_cloned(id) ?? "").is_empty() } } else { [] }
+        }
+        ids.filter { id => ask_keyring("has", id, "").code == 0 }
+    }
+}
+
+/// The argument before `read`, `save`, `forget` or `has` and a server's id.
+pub const KEYRING: str = "--keyring"
+
+priv fn ask_keyring(what: str, id: str, input: str) -> Ran needs { std.sys.Process } {
+    // Long enough for someone to unlock it.
+    run(std.sys.Process.self_path() ?? "", [KEYRING.clone(), what.clone(), id.clone()].to_vec(), 120, input)
+}
+
+/// The other side of `ask_keyring`. A password goes through stdin and stdout, never an argument.
+pub fn answer_keyring(what: str, id: str) -> u8 needs { credentials.WinCredSys, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    try {
+        match what {
+            "save" => {
+                let b = std.bytes.Bytes.new()
+                defer b.zeroize()
+                while (std.sys.Stdio.read_in(mut b) ?? 0) > 0 {}
+                credentials.set(SERVICE, id, std.text.from_utf8_lossy(b.view_of()))?
+                0
+            }
+            "forget" => { let _ = credentials.delete(SERVICE, id)?; 0 }
+            _ => {
+                let password = credentials.get(SERVICE, id)? ?? ""
+                defer password.zeroize()
+                if what == "read" { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(password)) }
+                if password.is_empty() { 1 } else { 0 }
+            }
+        }
+    } catch { credentials.CredentialError { message, .. } => { std.sys.Stdio.eprintln("fortibar: $message"); 2 } }
+}

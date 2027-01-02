@@ -1,0 +1,27 @@
+namespace fortibar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Node { Open, Half, Filled, Warning }
+
+/// 18 points at twice the density. The tray supplies the foreground colour.
+pub const SIDE: u64 = 36
+
+pub fn icon(node: Node) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SIDE * SIDE * 4)
+    for row in 0..SIDE {
+        for col in 0..SIDE {
+            let alpha = if col >= 22 && row >= 11 && row < 27 {
+                let i = (row - 11) * 14 + col - 22
+                match node {
+                    .Open => MONO_OPEN[i]
+                    .Half => MONO_HALF[i]
+                    .Filled => MONO_FILLED[i]
+                    .Warning => MONO_WARNING[i]
+                }
+            } else { MONO_STEM[row * SIDE + col] }
+            for _ in 0..3 { out.push(0) }
+            out.push(alpha)
+        }
+    }
+    out
+}

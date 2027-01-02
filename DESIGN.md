@@ -1,7 +1,7 @@
 ---
 version: "alpha"
 name: "FortiBar"
-description: "Quiet macOS product page: system type, white or black canvas, light-gray 22px cards, one cobalt accent from the app icon, dark stages for product UI."
+description: "Quiet macOS product page: system type, white or black canvas, light-gray 22px cards, one cobalt accent, dark stages for product UI."
 colors:
   light:
     bg: "#ffffff"
@@ -93,7 +93,7 @@ Tokens live as CSS custom properties at the top of `docs/css/style.css`; keep th
 
 FortiBar is a small menu bar VPN client, so the page is small too: hero, demo,
 six features, screenshots, install, footer. The canvas is plain white (black in
-dark mode); the only colour is the cobalt of the app icon, used for the primary
+dark mode); the only colour is cobalt, used for the primary
 button, links and feature icons. Product UI (the panel GIF, the Settings
 screenshots, all captured in dark appearance) always sits on a near-black
 `stage` panel in both schemes, so the app looks the same as on a Mac with a dark
@@ -107,20 +107,19 @@ reconnecting), red means error. No custom colours beyond that.
 
 ## App icon
 
-- Mark: a monogram "F" of rounded bars. The top bar is the menu bar; the middle
-  bar ends in a round node, the "connected" signal. No shields, locks or globes.
-- Tile: the standard 824pt continuous-corner squircle on a 1024pt canvas, a
-  diagonal gradient from cool blue `#3566e0` (top left) through `#1b2e92` to
-  midnight navy `#0b1140`, with a faint top rim light.
-- Mark `#ffffff` easing to `#dbe3f7` with a soft shadow; node `#34d96a`, the
-  app's green for a live tunnel, with a soft glow. Nothing else gets colour.
-- Small sizes are drawn, not downscaled: 16 and 32 px use heavier, pixel-snapped
-  bars and drop the effects.
-- Menu bar: the same F as a template glyph; the node shows the state (ring
-  disconnected, half connecting, filled for one tunnel, a badge with the count
-  for several).
-- Source of truth: `scripts/make_app_icon.swift` renders the appiconset and the
-  site's `icon.png`, `favicon.png` and full-bleed `apple-touch-icon.png`.
+FortiBar Mono uses a curved white F and a solid dot on a graphite tile
+(#383838 to #090909). The macOS icon has transparent margins. The touch
+icon is full bleed and the favicon has a larger mark.
+
+The tray uses a template glyph with an enlarged node. An empty ring means
+disconnected, a half ring means connecting and a solid dot means connected.
+An exclamation mark indicates a health problem. Multiple tunnels show a count.
+
+Run `python3 scripts/make_app_icon.py` with Pillow 13.1.0 and resvg-py 0.6.0
+to regenerate the app, tray, Linux SVG, Windows ICO and website icons.
+On macOS, run `python3 scripts/make_panel_demo.py` and
+`swift scripts/make_social_preview.swift assets/AppIcon.appiconset/icon_1024x1024.png docs/assets/social-preview.png`
+to update the demo and link preview.
 
 ## Colors
 
@@ -151,7 +150,7 @@ reconnecting), red means error. No custom colours beyond that.
 - Flat. Cards are `surface` fills with no border and no shadow.
 - Hairlines (`hairline`) separate the sticky nav, footer and code blocks.
 - The nav is translucent (`backdrop-filter: saturate(180%) blur(20px)`), like macOS toolbars.
-- The only shadow is an accent-tinted `drop-shadow` under the hero app icon. Screenshots bring their own window shadows.
+- The only shadow is an neutral `drop-shadow` under the hero app icon. Screenshots bring their own window shadows.
 
 ## Shapes
 

@@ -1,0 +1,100 @@
+/// The app's files: config.json, stats.json, state.json, the command socket and the log. Names, places
+/// and formats are the Swift app's.
+namespace fortibar
+
+@derive(std.Eq)
+pub struct Paths { pub dir: str, pub log: str }
+
+pub fn Paths.under(home: str) -> Paths { Paths { dir: "$home/Library/Application Support/FortiBar", log: "$home/Library/Logs/FortiBar/fortibar.log" } }
+
+/// The Swift app's places on a Mac, and the usual ones elsewhere.
+pub fn home_paths() -> Paths needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => Paths.under(std.sys.Env.var("HOME") ?? "/")
+        .Windows => Paths { dir: "${std.sys.Env.var("APPDATA") ?? "C:"}/FortiBar", log: "${std.sys.Env.var("LOCALAPPDATA") ?? "C:"}/FortiBar/fortibar.log" }
+        _ => Paths { dir: "${std.sys.config_dir() ?? "/"}/fortibar", log: "${std.sys.state_dir() ?? "/"}/fortibar/fortibar.log" }
+    }
+}
+
+pub fn Paths.config(p: Paths) -> str { "${p.dir}/config.json" }
+pub fn Paths.state(p: Paths) -> str { "${p.dir}/state.json" }
+pub fn Paths.stats(p: Paths) -> str { "${p.dir}/stats.json" }
+/// shortcut: a Unix socket's path has room for 103 bytes, so a home folder over 50 long gets no command
+/// line. The Swift app falls back to the temporary folder; add that if someone has one.
+pub fn Paths.socket(p: Paths) -> str { "${p.dir}/cli.sock" }
+
+pub fn load_config(p: Paths) -> Config needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(p.config()) catch {
+        std.sys.IoError { .. } => return Config {}
+        std.Malformed { .. } => ""
+    }
+    Config.parse(text) catch {
+        // The next save replaces the file, so keep the unreadable one.
+        std.json.Bad { .. } => { let _ = try std.sys.Fs.copy_file(p.config(), "${p.config()}.invalid"); Config {} }
+    }
+}
+
+/// Changes config.json as it is now on disk, one writer at a time: the app and the command line both do.
+pub fn edit_config(p: Paths, change: (mut Config) -> ()) -> Config needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.dir)?
+    std.sys.Fs.with_lock("${p.dir}/.config.lock", .Exclusive) {
+        let c = load_config(p)
+        change(mut c)
+        std.sys.write_text(p.config(), c.show())?
+        c
+    }?
+}
+
+pub fn load_sessions(p: Paths) -> Vec<Session> needs { std.sys.Fs } { parse_sessions(std.sys.Fs.read_text(p.stats()) ?? "[]") }
+
+priv const LOG_LIMIT: u64 = 2_000_000
+
+/// Adds lines to the log, which starts over at 2 MB and keeps the last one as `.1`.
+pub fn append_log(p: Paths, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = if (try std.sys.Fs.stat(p.log)) is .Ok(st) { st.len } else {
+        std.sys.Fs.make_dir_all(p.log[..p.log.rfind("/") ?? 0].clone())?
+        0
+    }
+    if size > LOG_LIMIT { std.sys.Fs.rename(p.log, "${p.log}.1")? }
+    let fd = std.sys.Fs.open(p.log, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+// state.json: what the running app tells the command line
+
+@derive(std.Json, std.Eq)
+pub struct TunnelState {
+    pub id: str
+    pub name: str
+    pub state: str
+    @std.Json(omit_empty) pub ip: Option<str>
+    @std.Json(omit_empty) pub interface: Option<str>
+    @std.Json(omit_empty) pub since: Option<str>
+    pub routes: Vec<str>
+}
+
+@derive(std.Json, std.Eq)
+pub struct ErrorState { pub message: str, pub date: str }
+
+@derive(std.Json, std.Eq)
+pub struct State {
+    pub pid: i64
+    pub updated: str
+    @std.Json(rename: "allowMultipleConnections") pub many: bool
+    pub tunnels: Vec<TunnelState>
+    /// The last failure of each server.
+    pub errors: Map<str, ErrorState>
+}
+
+pub fn state_of(e: Engine, pid: u64, wall: i64) -> State {
+    let errors: Map<str, ErrorState> = Map.new()
+    e.errors.for_each { id, f => errors.insert(id.clone(), ErrorState { message: f.message.clone(), date: iso(f.at) }) }
+    State {
+        pid: pid.to_i64(), updated: iso(wall), many: e.config.allow_multiple_connections, errors,
+        tunnels: e.tunnels.map { t => TunnelState {
+            id: t.server.id.clone(), name: t.server.name.clone(), state: t.phase.word(), ip: t.run.ip.clone(),
+            interface: t.run.iface.clone(), since: t.run.since.map { move s => iso(s) }, routes: t.run.routes.clone(),
+        } }
+    }
+}

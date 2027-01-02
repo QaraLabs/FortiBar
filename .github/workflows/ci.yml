@@ -5,6 +5,7 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,21 +14,75 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BLOOD: "0.0.30"
+
 jobs:
-  test:
-    name: Build and test
-    runs-on: macos-26
-    timeout-minutes: 30
+  unix:
+    name: Test and build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26, archive: macos-arm64 }
+          - { os: ubuntu-24.04, archive: linux-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Build and run unit tests
+      - name: Install Blood
+        working-directory: ${{ runner.temp }}
         run: |
-          xcodebuild test \
-            -project FortiBar.xcodeproj \
-            -scheme FortiBar \
-            -destination 'platform=macOS' \
-            CODE_SIGNING_ALLOWED=NO
+          base=https://github.com/anomalyco/blood/releases/download/v$BLOOD
+          file=blood-$BLOOD-${{ matrix.archive }}.tar.gz
+          curl -fsSLO "$base/$file"
+          curl -fsSL "$base/SHA256SUMS.txt" | grep "  $file\$" | shasum -a 256 -c -
+          mkdir blood-bin && tar -xzf "$file" -C blood-bin
+          echo "$PWD/blood-bin" >> "$GITHUB_PATH"
+      - name: Unit tests
+        run: blood test
+      - name: End to end
+        run: sim/check.sh
+      - name: Build
+        run: blood build fortibar.main --opt 3 -o "$RUNNER_TEMP/fortibar" && "$RUNNER_TEMP/fortibar" version
+
+  windows:
+    name: Test and build (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        working-directory: ${{ runner.temp }}
+        run: |
+          $base = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD"
+          $file = "blood-$env:BLOOD-windows-x86_64.zip"
+          Invoke-WebRequest "$base/$file" -OutFile $file
+          $sums = (Invoke-WebRequest "$base/SHA256SUMS.txt").Content
+          if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+          $want = (($sums -split "`n") | Where-Object { $_ -match "  $([regex]::Escape($file))\s*$" }) -split " " | Select-Object -First 1
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $want) { throw "checksum of $file" }
+          Expand-Archive $file blood-bin
+          Split-Path (Get-ChildItem blood-bin -Recurse -Filter blood.exe | Select-Object -First 1).FullName >> $env:GITHUB_PATH
+      - name: Unit tests
+        run: blood test
+      - name: Build
+        run: |
+          blood build fortibar.main --opt 3 -o FortiBar-raw.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npx --yes resedit-cli@3.1.1 FortiBar-raw.exe FortiBar.exe --icon assets/fortibar.ico
+      - name: Start the app and talk to it
+        run: |
+          function Expect($text, $out) { if ("$out" -notmatch [regex]::Escape($text)) { throw "expected '$text', got: $out" } }
+          $env:APPDATA = $env:LOCALAPPDATA = (New-Item -ItemType Directory "$env:RUNNER_TEMP\home").FullName
+          $app = Start-Process .\FortiBar.exe -PassThru
+          foreach ($i in 1..100) { if (Test-Path "$env:APPDATA\FortiBar\state.json") { break }; Start-Sleep -Milliseconds 100 }
+          Expect "No active tunnels" (.\FortiBar.exe status)
+          Expect "Added Test" ("secret" | .\FortiBar.exe add Test --host vpn.example.com --user me --password-stdin)
+          Expect '"has_password": true' (.\FortiBar.exe show Test --json)
+          Expect "Removed Test" (.\FortiBar.exe remove Test --yes)
+          Stop-Process $app

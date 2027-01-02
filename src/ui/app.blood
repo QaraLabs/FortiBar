@@ -1,0 +1,331 @@
+/// The app on the main thread: the menu bar or tray item, what its rows do, and a Mac's news. The engine
+/// runs on a thread of its own, so an open menu or form never holds up a tunnel.
+namespace fortibar
+
+@derive(Copy)
+@repr(C) pub struct Point { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// Calls that any thread may make.
+@target(os: "macos")
+pub shareable extern service Signals {
+    priv fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    priv fn pool_pop(pool: Obj) = "objc_autoreleasePoolPop"
+    @objc_class("NSApplication") priv fn app_class() -> Obj
+    @objc("sharedApplication") priv fn app(c: Obj) -> Obj
+    @objc_class("NSEvent") priv fn event_class() -> Obj
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    priv fn event(c: Obj, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, a: i64, b: i64) -> Option<Obj>
+    @objc("postEvent:atStart:") priv fn post(app: Obj, event: Obj, first: bool)
+}
+
+/// Observers of the system's notifications.
+@target(os: "macos")
+pub extern service Notices {
+    @objc_class("NSWorkspace") fn workspace_class() -> Obj
+    @objc("sharedWorkspace") fn workspace(c: Obj) -> Obj
+    @objc("notificationCenter") fn center_of(workspace: Obj) -> Obj
+    @objc_class("NSNotificationCenter") fn center_class() -> Obj
+    @objc("defaultCenter") fn center(c: Obj) -> Obj
+    @objc("addObserverForName:object:queue:usingBlock:") fn observe(center: Obj, name: Obj, object: Option<Obj>, queue: Option<Obj>, f: objc.ObjcBlock<fn(Obj) -> ()>) -> Obj
+    @objc_block("repeatable") fn block(f: Obj -> ()) -> objc.ObjcBlock<fn(Obj) -> ()>
+}
+
+/// Ends the main thread's wait for an event. Any thread may call it.
+pub fn poke() needs { Signals } {
+    let pool = Signals.pool_push()
+    defer Signals.pool_pop(pool)
+    // NSEventTypeApplicationDefined
+    if Signals.event(Signals.event_class(), 15, Point {}, 0, 0.0, 0, .None, 0, 0, 0) is .Some(e) { Signals.post(Signals.app(Signals.app_class()), e, false) }
+}
+
+/// Passes sleep, waking and quitting on to the engine as one byte each. When macOS ends the app, for an
+/// update or at logout, it waits here, since the engine ends it once the tunnels are down.
+priv fn observe(fd: i32) needs { Notices, AppKit, Kernel, objc.BlockSys, objc.BlockRuntime } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let system = Notices.center_of(Notices.workspace(Notices.workspace_class()))
+    let news: [(str, u8); 2] = [("NSWorkspaceWillSleepNotification", 's'), ("NSWorkspaceDidWakeNotification", 'w')]
+    for x in news {
+        let what = x.1
+        let b = Notices.block() { _ => { let _ = Kernel.say(fd, [what], 1, 0) } }
+        let _ = Notices.observe(system, ns(x.0), .None, .None, b)
+        objc.block_release(move b)
+    }
+    let b = Notices.block() { _ =>
+        let _ = Kernel.say(fd, ['q'], 1, 0)
+        let nothing: [u8; 1] = [0]
+        let _ = Kernel.receive(fd, mut nothing, 1, 0)
+    }
+    let _ = Notices.observe(Notices.center(Notices.center_class()), ns("NSApplicationWillTerminateNotification"), .None, .None, b)
+    objc.block_release(move b)
+}
+
+/// Saves what the form says: the password first, so the profile never comes without it.
+priv fn save_server(home: Home, s: Server, password: str) needs { Vault, std.sys.Fs } fails { Refused } {
+    if !password.is_empty() && !Vault.save(s.id, password) { fail Refused { why: "The system's keyring did not take the password" } }
+    let _ = edit_config(home.paths) { mut c =>
+        if c.servers.find_index({ x => x.id == s.id }) is .Some(i) { c.servers[i] = s.clone() } else { c.servers.push(s.clone()) }
+    } catch { std.sys.IoError { kind, .. } => fail Refused { why: "Could not save config.json: ${kind.message()}" } }
+}
+
+pub fn new_id() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? std.crypto.sha256(std.bytes.of_str("${std.perf.now_ns()}")).to_vec()
+    // Version 4, variant 1.
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    uuid_text(b.view_of())
+}
+
+priv fn open_form(home: Home, post: Post, v: View, id: Option<str>) needs { AppKit, Vault, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    if !can_ask() { post.leave(.Say { title: "Nothing to ask with", text: "Install zenity or kdialog, or use: fortibar add, fortibar edit" }); return }
+    let blank = Server { id: new_id(), name: "", host: "", username: "", password: .None, trusted_cert: .None, icon: .None, health_check_host: .None }
+    let known: Option<Server> = if id is .Some(i) { v.config.server(i) } else { .None }
+    let is_new = known is .None
+    let old = known.clone() ?? blank
+    let has = v.with_password.contains(old.id)
+    let answer = if std.os.target() is .MacOs { edit_server(old, is_new, has, { s => problem_with(v.config, s, known) }) } else { ask_server(old, is_new, has, { s => problem_with(v.config, s, known) }) }
+    match answer {
+        .Cancel => return
+        .Remove => remove_server(home, post, old.id)
+        .Save { server, password } => try { save_server(home, server, password)? } catch { Refused { why } => { let _ = confirm("Could not save ${server.name}", why, ["OK"]) } }
+    }
+    post.leave(.Reload)
+}
+
+priv fn problem_with(c: Config, s: Server, known: Option<Server>) -> Option<str> {
+    let why = s.problem(known)
+    if why is .Some(_) { why } else if name_taken(c, s) { .Some("A server named \"${s.name}\" already exists") } else { .None }
+}
+
+priv fn remove_server(home: Home, post: Post, id: str) needs { Vault, std.sys.Fs } {
+    post.event(.Disconnect { id: id.clone() })
+    // The password goes only once the server really is gone.
+    if (try edit_config(home.paths) { mut c => c.servers = c.servers.filter { s => s.id != id } }) is .Ok(_) { Vault.forget(id) }
+}
+
+/// Changes one thing about a server, from its menu.
+priv fn change_server(home: Home, post: Post, id: str, change: (mut Server) -> ()) needs { AppKit, std.sys.Fs, std.sys.Process } {
+    let problem: Option<str> = .None
+    let _ = try edit_config(home.paths) { mut c =>
+        for s in mut c.servers {
+            if s.id != id { continue }
+            let next = s.clone()
+            change(mut next)
+            problem = next.problem(.Some(s.clone()))
+            if problem is .None { s = next }
+        }
+    }
+    if problem is .Some(why) { let _ = confirm("Not changed", why, ["OK"]) }
+    post.leave(.Reload)
+}
+
+pub fn name_taken(c: Config, s: Server) -> bool { c.servers.any({ x => x.id != s.id && std.text.lower(x.name) == std.text.lower(s.name) }) }
+
+/// Links `fortibar` to this program where the shell looks. It never replaces anything.
+priv fn link_command() -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let me = std.sys.Process.self_path() ?? ""
+    if me.contains("/AppTranslocation/") { return "macOS runs FortiBar from a temporary copy. Move FortiBar to Applications, open it again, then install." }
+    let dirs = if std.os.target() is .Linux { ["${std.sys.home_dir() ?? ""}/.local/bin"].to_vec() } else { ["/opt/homebrew/bin".clone(), "/usr/local/bin".clone()].to_vec() }
+    for dir in dirs { if (try std.sys.Fs.lstat("$dir/fortibar")) is .Ok(_) { return "$dir/fortibar is already there" } }
+    for dir in dirs { if (try std.os.symlink(me, "$dir/fortibar")) is .Ok(_) { return "Installed $dir/fortibar" } }
+    "${std.text.join(dirs, " and ")} can't be written. Run: sudo ln -s '$me' /usr/local/bin/fortibar"
+}
+
+/// Changes the permission, which asks for an administrator's password, and says how it went.
+priv fn change_permission(post: Post, v: View, install: bool) needs { std.sys.Process, std.sys.Env } {
+    let why = try {
+        if install { install_helper(v.binary.clone() ?? "")? } else { remove_helper()? }
+        ""
+    } catch { Refused { why } => why }
+    if !why.is_empty() { post.leave(.Say { title: "Permission not changed", text: why }) } else if std.os.target() is .Windows && install { post.event(.Quit) }
+    post.leave(.Check)
+}
+
+/// Waits until there is something to draw: a click, news from the engine, or an event of the system's.
+/// Answers whether `tray.update` should run.
+priv fn wait(tray: menubar.Tray, mut poller: std.sys.Poller, mut watched: i32) -> bool needs { AppKit, Messages, std.sys.Poll } {
+    match std.os.target() {
+        .MacOs => next_event()
+        .Windows => {
+            let m = Message {}
+            if Messages.next(mut m, 0, 0, 0) > 0 { let _ = Messages.dispatch(m) }
+            true
+        }
+        _ => {
+            // The tray's connection to the desktop, which can go away and come back.
+            let fd = tray.fd() ?? -1
+            if fd != watched {
+                if watched >= 0 { let _ = try std.sys.Poll.deregister(mut poller, watched) }
+                if fd >= 0 { let _ = try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) }
+                watched = fd
+            }
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = try std.sys.Poll.wait(mut poller, mut events, .None)
+            true
+        }
+    }
+}
+
+priv linear struct EngineArgs {
+    home: Home
+    post: Post
+    door: Door
+    ears: Ears
+    poller: std.sys.Poller
+    view: std.sync.Shared<std.sync.Mutex<View>>
+    view_gen: std.sync.Shared<std.sync.Atomic<u64>>
+    bell: Bell
+}
+
+/// Runs the app until it's asked to quit.
+pub fn run_app(home: Home) -> u8
+    needs {
+        menubar.Mac, menubar.Win, menubar.Linux, AppKit, Notices, Signals, Messages, Shell, Netlink, objc.BlockSys, objc.BlockRuntime, Kernel, Posix, Vault, std.os.Libc, std.sys.Threads,
+        std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio,
+    }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    // An update starts the new version while the old one still closes its tunnels.
+    for _ in 0..40 { if is_served(home.paths) { std.sys.Clock.sleep(std.time.millis(250)) } else { break } }
+    if is_served(home.paths) { std.sys.Stdio.eprintln("FortiBar is already running"); return 1 }
+    let is_first = !(std.sys.Fs.exists(home.paths.config()) ?? true)
+    if is_first { let _ = edit_config(home.paths, { mut _ => {} })? }
+
+    // A console program, so that commands print. As an app it lets go of the window that came with it.
+    if std.os.target() is .Windows { let _ = Shell.leave_console() }
+    // Before any thread starts, so that they leave these signals alone.
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int].to_vec())?
+    defer { let _ = try signals.close() }
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let app_ready = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move app_ready)
+    let bell = Bell { waker: poller.waker(std.sys.WAKE_TOKEN)?, thread: if std.os.target() is .Windows { Messages.thread() } else { 0 }, ready: app_ready.share() }
+    defer bell.close()
+    let view = std.sync.Shared.new_mutex(View {})
+    defer std.sync.Shared.release_mutex(move view)
+    let view_gen = std.sync.Shared.new_atomic<u64>(1)
+    defer std.sync.Shared.release_atomic(move view_gen)
+
+    // Create the control pair and start the engine thread BEFORE AppKit/tray init so CLI commands and
+    // state.json become ready in parallel with GUI startup (~10x faster startup-to-ready).
+    let control: i32 = -1
+    let control_main: i32 = -1
+    if std.os.target() is .MacOs {
+        let (ours, theirs) = std.os.unix_pair()?
+        control = std.os.into_raw(move theirs)
+        control_main = std.os.into_raw(move ours)
+        // SO_RCVTIMEO: macOS waits this long at most for the tunnels.
+        let limit: [u8; 16] = [12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let _ = Kernel.set_option(control_main, 0xffff, 0x1006, limit, 16)
+    }
+    let engine_poller = std.sys.Poll.open()?
+    let engine_waker = engine_poller.waker(std.sys.WAKE_TOKEN) catch {
+        e => { let _ = try std.sys.Poll.close(mut engine_poller); fail e }
+    }
+    let post = Post.new(move engine_waker)
+    defer post.close()
+    let door = listen(home.paths) catch {
+        e => { let _ = try std.sys.Poll.close(mut engine_poller); fail e }
+    }
+    let ears = Ears { listener: door.fd.borrow().raw_fd(), control, network: network_news(), signals: if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 } }
+    let engine_args = EngineArgs { home: home.clone(), post: post.share(), door: move door, ears, poller: move engine_poller, view: view.share(), view_gen: view_gen.share(), bell: bell.share() }
+    let opts = std.sys.Thread.Options { name: .Some("fortibar-engine"), stack_bytes: .Some(524_288) }
+    let engine = match std.sys.Thread.spawn(move engine_args, opts, { move a =>
+        let EngineArgs { home: eh, post: ep, door: ed, ears: ee, poller: p, view: ev, view_gen: eg, bell: eb } = move a
+        run_engine(eh, ep, ed, ee, mut p, ev, eg, eb)
+        let _ = try std.sys.Poll.close(mut p)
+        let Door { fd: dfd, token: _ } = move ed
+        std.sys.Net.close_quiet(move dfd)
+        ep.close()
+        eb.close()
+        std.sync.Shared.release_mutex(move ev)
+        std.sync.Shared.release_atomic(move eg)
+        // Gone before the app is, or the next start finds a dead socket.
+        let _ = try std.sys.Fs.remove(eh.paths.socket())
+        // Ends the app from here, because an open menu or form would keep the main thread.
+        std.sys.Process.exit(0)
+    }) {
+        .Ok(t) => t
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let EngineArgs { door: ed, poller: p, post: ep, bell: eb, view: ev, view_gen: eg, .. } = move arg
+            let _ = try std.sys.Poll.close(mut p)
+            let Door { fd: dfd, token: _ } = move ed
+            std.sys.Net.close_quiet(move dfd)
+            ep.close()
+            eb.close()
+            std.sync.Shared.release_mutex(move ev)
+            std.sync.Shared.release_atomic(move eg)
+            fail error
+        }
+    }
+
+    let tray = menubar.open()
+    defer tray.close()
+    if std.os.target() is .MacOs {
+        add_edit_menu()
+        AppKit.launched(AppKit.app(AppKit.app_class()))
+        observe(control_main)
+    }
+    app_ready.with { r => r.store(true, .Release) }
+    let watched: i32 = -1
+    let seen_gen: u64 = 0
+    let need_draw = true
+    while true {
+        let cur_gen = view_gen.with { g => g.load(.Acquire) }
+        if need_draw || cur_gen != seen_gen {
+            seen_gen = cur_gen
+            let v = std.sync.Shared.with_mutex(view) { v => v.clone() }
+            let did: Vec<Action> = []
+            let now = std.sys.Clock.wall()
+            let offset = std.sys.Clock.zone_offset(now) ?? 0
+            // Windows asks programs to end through their windows.
+            if !tray.update({ mut bar => draw(mut bar, v, now.ns / 1_000_000_000, offset, mut did) }) { post.event(.Quit) }
+            for a in did { act(home, post, v, a) }
+        }
+        need_draw = wait(tray, mut poller, mut watched)
+    }
+    engine.join()
+    0
+}
+
+priv fn act(home: Home, post: Post, v: View, a: Action) needs { AppKit, Vault, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env } {
+    match a {
+        .Connect { id } => post.event(.Connect { id: id.clone() })
+        .Disconnect { id } => post.event(.Disconnect { id: id.clone() })
+        .Add => open_form(home, post, v, .None)
+        .Edit { id } => open_form(home, post, v, .Some(id.clone()))
+        .AllowMultiple { on } => { let _ = try edit_config(home.paths) { mut c => c.allow_multiple_connections = on }; post.leave(.Reload) }
+        .HealthCheck { on } => { let _ = try edit_config(home.paths) { mut c => c.health_check = on }; post.leave(.Reload) }
+        .SetUpPermission => change_permission(post, v, true)
+        .RemovePermission => change_permission(post, v, false)
+        .LinkCommand => { let _ = confirm("Command Line Tool", link_command(), ["OK"]) }
+        .OpenLog => match std.os.target() {
+            .MacOs => { let _ = run("/usr/bin/open", [home.paths.log.clone()].to_vec(), 10) }
+            .Windows => { let _ = run("cmd", ["/c".clone(), "start".clone(), "".clone(), home.paths.log.replace("/", "\\")].to_vec(), 10) }
+            _ => { let _ = run("xdg-open", [home.paths.log.clone()].to_vec(), 10) }
+        }
+        .ClearStats => if confirm("Clear the statistics?", "The history of every server is deleted.", ["Clear", "Cancel"]) { post.leave(.ClearStats) }
+        .Remove { id } => {
+            let .Some(s) = v.config.server(id) else { return }
+            if confirm("Remove ${s.name}?", "Its saved password is deleted too.", ["Remove", "Cancel"]) { remove_server(home, post, id); post.leave(.Reload) }
+        }
+        .Flip { id, what } => change_server(home, post, id) { mut s =>
+            match what { .NoRoutes => s.no_routes_dns = !s.no_routes_dns, .AtLaunch => s.auto_connect = !s.auto_connect, .Reconnect => s.auto_reconnect = !s.auto_reconnect }
+        }
+        .Change { id, what } => {
+            let .Some(s) = v.config.server(id) else { return }
+            let (label, old) = match what {
+                .Routes => ("Static routes, such as 10.20.30.0/24", std.text.join(s.static_routes, ", "))
+                .HealthHost => ("Host inside the tunnel to ping (empty: the tunnel's far end)", s.health_check_host.clone() ?? "")
+                .Certificate => ("Certificate (empty: trusted on the next connection)", s.cert())
+            }
+            let .Some(text) = prompt(s.name, label, old, false) else { return }
+            change_server(home, post, id) { mut s =>
+                match what { .Routes => s.static_routes = words_of(text), .HealthHost => s.health_check_host = filled(.Some(text.clone())), .Certificate => s.trusted_cert = filled(.Some(text.clone())) }
+            }
+        }
+        .Quit => post.event(.Quit)
+    }
+}

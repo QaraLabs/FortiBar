@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 // Draws the 1280x640 social preview (GitHub repository card, link previews).
 //
-//     swift scripts/make_social_preview.swift FortiBar/Assets.xcassets/AppIcon.appiconset/icon_1024x1024.png docs/assets/social-preview.png
+//     swift scripts/make_social_preview.swift assets/AppIcon.appiconset/icon_1024x1024.png docs/assets/social-preview.png
 //
 // The app icon is read from the appiconset so the card always matches the current logo.
 import AppKit
@@ -23,13 +23,13 @@ func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
     ])!
 }
 
-// Background: the icon's midnight blue, lighter in the top-left corner
-let bg = CGGradient(colorsSpace: space, colors: [color(0x2b49b8), color(0x14217a), color(0x0a1040)] as CFArray,
+// Background: the icon's graphite, lighter in the top-left corner
+let bg = CGGradient(colorsSpace: space, colors: [color(0x424242), color(0x222222), color(0x090909)] as CFArray,
                     locations: [0, 0.55, 1])!
 ctx.drawLinearGradient(bg, start: CGPoint(x: 0, y: CGFloat(height)), end: CGPoint(x: CGFloat(width), y: 0), options: [])
 
 // Soft glow behind the icon
-let glow = CGGradient(colorsSpace: space, colors: [color(0x6f8dff, 0.35), color(0x6f8dff, 0)] as CFArray, locations: [0, 1])!
+let glow = CGGradient(colorsSpace: space, colors: [color(0xffffff, 0.35), color(0xffffff, 0)] as CFArray, locations: [0, 1])!
 ctx.drawRadialGradient(glow, startCenter: CGPoint(x: 330, y: 320), startRadius: 0,
                        endCenter: CGPoint(x: 330, y: 320), endRadius: 360, options: [])
 
@@ -48,15 +48,15 @@ func draw(_ text: String, at point: CGPoint, size: CGFloat, weight: NSFont.Weigh
 let left: CGFloat = 610
 draw("FortiBar", at: CGPoint(x: left, y: 320), size: 128, weight: .bold, color: .white, kern: -2)
 draw("FortiVPN in your Mac's menu bar", at: CGPoint(x: left + 4, y: 262), size: 38, weight: .medium,
-     color: NSColor(cgColor: color(0xcfd9ff))!)
+     color: NSColor(cgColor: color(0xdedede))!)
 draw("Several tunnels  ·  Auto-reconnect  ·  Keychain  ·  CLI", at: CGPoint(x: left + 4, y: 205), size: 26, weight: .regular,
-     color: NSColor(cgColor: color(0x9fb2f0))!)
+     color: NSColor(cgColor: color(0xbbbbbb))!)
 
-// Green "connected" dot, like the one in the logo
-ctx.setFillColor(color(0x34d46b))
+// Solid connection indicator, like the one in the logo
+ctx.setFillColor(color(0xffffff))
 ctx.fillEllipse(in: CGRect(x: left + 6, y: 150, width: 22, height: 22))
-draw("Open source  ·  macOS 13+  ·  Built on openfortivpn", at: CGPoint(x: left + 42, y: 147), size: 24, weight: .medium,
-     color: NSColor(cgColor: color(0xcfd9ff))!)
+draw("Open source  ·  macOS 15+  ·  Built on openfortivpn", at: CGPoint(x: left + 42, y: 147), size: 24, weight: .medium,
+     color: NSColor(cgColor: color(0xdedede))!)
 
 guard let cg = ctx.makeImage(),
       let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { exit(1) }

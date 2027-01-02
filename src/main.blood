@@ -1,0 +1,17 @@
+/// FortiBar: `fortibar <command>` runs the command line tool, anything else the menu bar app.
+namespace fortibar
+
+/// What both programs need: this one, and the simulator with its own passwords and helper.
+pub bundle System = {
+    menubar.Mac, menubar.Win, menubar.Linux, AppKit, Notices, Signals, Messages, Shell, Kernel, Netlink, Posix, Keys,
+    objc.BlockSys, objc.DarwinBlockRuntime, std.os.Libc, std.sys.Threads.Live,
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { System, SystemVault, credentials.WinCredSys, std.sys.Host } {
+        let home = Home { paths: home_paths(), helper: real_helper() }
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == KEYRING { return answer_keyring(args[1], args[2]) }
+        if is_command(args) { run_command(home, args) } else { run_app(home)? }
+    }
+}

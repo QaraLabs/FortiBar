@@ -1,0 +1,216 @@
+/// The server form: a native alert with fields in it. It runs on the main thread until it's answered,
+/// while the engine goes on with its own.
+namespace fortibar
+
+@derive(Copy)
+@repr(C) pub struct Box4 { x: f64, y: f64, w: f64, h: f64 }
+
+@target(os: "macos")
+pub extern service AppKit {
+    priv fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    priv fn pool_pop(pool: Obj) = "objc_autoreleasePoolPop"
+    priv fn sel(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    @objc_class("NSString") priv fn string_class() -> Obj
+    @objc("stringWithUTF8String:") priv fn string(c: Obj, s: std.ffi.CStr) -> Obj
+    @objc("lengthOfBytesUsingEncoding:") priv fn byte_count(s: Obj, encoding: u64) -> u64
+    @objc("getCString:maxLength:encoding:") priv fn copy_text(s: Obj, @ptr mut into: [u8], room: u64, encoding: u64) -> bool
+
+    @objc_class("NSApplication") priv fn app_class() -> Obj
+    @objc("sharedApplication") priv fn app(c: Obj) -> Obj
+    @objc("finishLaunching") priv fn launched(app: Obj)
+    @objc("activateIgnoringOtherApps:") priv fn activate(app: Obj, now: bool)
+    @objc("setMainMenu:") priv fn set_main_menu(app: Obj, menu: Obj)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") priv fn next_event(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>
+    @objc("sendEvent:") priv fn send(app: Obj, event: Obj)
+    @objc("type") priv fn event_type(event: Obj) -> u64
+    @objc_class("NSDate") priv fn date_class() -> Obj
+    @objc("distantFuture") priv fn never(c: Obj) -> Obj
+
+    @objc_class("NSMenu") priv fn menu_class() -> Obj
+    @objc_class("NSMenuItem") priv fn item_class() -> Obj
+    @objc("new") priv fn new(c: Obj) -> Obj
+    @objc("initWithTitle:") priv fn titled(menu: Obj, title: Obj) -> Obj
+    @objc("alloc") priv fn alloc(c: Obj) -> Obj
+    @objc("addItem:") priv fn add_item(menu: Obj, item: Obj)
+    @objc("setSubmenu:") priv fn set_submenu(item: Obj, menu: Obj)
+    @objc("addItemWithTitle:action:keyEquivalent:") priv fn add_command(menu: Obj, title: Obj, action: Obj, key: Obj) -> Obj
+
+    @objc_class("NSAlert") priv fn alert_class() -> Obj
+    @objc("setMessageText:") priv fn set_message(alert: Obj, text: Obj)
+    @objc("setInformativeText:") priv fn set_details(alert: Obj, text: Obj)
+    @objc("addButtonWithTitle:") priv fn add_button(alert: Obj, title: Obj) -> Obj
+    @objc("setAccessoryView:") priv fn set_accessory(alert: Obj, view: Obj)
+    @objc("window") priv fn window(alert: Obj) -> Obj
+    @objc("setInitialFirstResponder:") priv fn focus(window: Obj, view: Obj)
+    @objc("layout") priv fn layout(alert: Obj)
+    @objc("runModal") priv fn run(alert: Obj) -> i64
+
+    @objc_class("NSView") priv fn view_class() -> Obj
+    @objc("initWithFrame:") priv fn framed(view: Obj, move frame: Box4) -> Obj
+    @objc("setFrame:") priv fn set_frame(view: Obj, move frame: Box4)
+    @objc("addSubview:") priv fn add_view(to: Obj, view: Obj)
+    @objc("setNextKeyView:") priv fn set_next(view: Obj, next: Obj)
+    @objc_class("NSTextField") priv fn field_class() -> Obj
+    @objc_class("NSSecureTextField") priv fn secret_class() -> Obj
+    @objc("labelWithString:") priv fn label(c: Obj, text: Obj) -> Obj
+    @objc("setAlignment:") priv fn align(field: Obj, how: i64)
+    @objc("setPlaceholderString:") priv fn set_hint(field: Obj, text: Obj)
+    @objc("setAccessibilityLabel:") priv fn set_spoken(view: Obj, text: Obj)
+    @objc("setStringValue:") priv fn set_value(field: Obj, text: Obj)
+    @objc("stringValue") priv fn value(field: Obj) -> Obj
+    @objc_class("NSButton") priv fn button_class() -> Obj
+    @objc("checkboxWithTitle:target:action:") priv fn checkbox(c: Obj, title: Obj, target: Option<Obj>, action: Option<Obj>) -> Obj
+    @objc("setState:") priv fn set_state(button: Obj, state: i64)
+    @objc("state") priv fn state(button: Obj) -> i64
+    @objc_class("NSPopUpButton") priv fn popup_class() -> Obj
+    @objc("initWithFrame:pullsDown:") priv fn popup(view: Obj, move frame: Box4, pulls: bool) -> Obj
+    @objc("addItemWithTitle:") priv fn add_choice(popup: Obj, title: Obj)
+    @objc("selectItemWithTitle:") priv fn choose(popup: Obj, title: Obj)
+    @objc("titleOfSelectedItem") priv fn chosen(popup: Obj) -> Option<Obj>
+    @objc("release") priv fn release(o: Obj)
+}
+
+priv fn ns(s: str) -> Obj needs { AppKit } {
+    provide { std.mem.Arena } { AppKit.string(AppKit.string_class(), std.ffi.CStr.from_str(s.replace("\0", "")) catch { std.Malformed { .. } => c"" }) }
+}
+
+priv fn from_ns(s: Obj) -> str needs { AppKit } {
+    let n = AppKit.byte_count(s, 4)
+    let b: Vec<u8> = Vec.filled(n + 1, 0)
+    defer b.zeroize()
+    if !AppKit.copy_text(s, mut b.items.slice_mut(0, n + 1), n + 1, 4) { return "" }
+    std.text.from_utf8_lossy(b.view_of()[..n])
+}
+
+/// An Edit menu, without which ⌘V doesn't reach the fields of an app that lives in the menu bar.
+pub fn add_edit_menu() needs { AppKit } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let edit = AppKit.titled(AppKit.alloc(AppKit.menu_class()), ns("Edit"))
+    for x in [(c"undo:", "Undo", "z"), (c"cut:", "Cut", "x"), (c"copy:", "Copy", "c"), (c"paste:", "Paste", "v"), (c"selectAll:", "Select All", "a")] {
+        let _ = AppKit.add_command(edit, ns(x.1), AppKit.sel(x.0), ns(x.2))
+    }
+    let item = AppKit.new(AppKit.item_class())
+    AppKit.set_submenu(item, edit)
+    let main = AppKit.new(AppKit.menu_class())
+    AppKit.add_item(main, item)
+    AppKit.set_main_menu(AppKit.app(AppKit.app_class()), main)
+}
+
+/// Waits for the next event and passes it on. Answers whether the menu or view may need a redraw.
+pub fn next_event() -> bool needs { AppKit } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let app = AppKit.app(AppKit.app_class())
+    let .Some(e) = AppKit.next_event(app, std.u64.MAX, AppKit.never(AppKit.date_class()), ns("kCFRunLoopDefaultMode"), true) else { return false }
+    let kind = AppKit.event_type(e)
+    AppKit.send(app, e)
+    // Mouse clicks (1..=4, 25, 26), keyboard (10..=12), and our ApplicationDefined poke (15).
+    kind == 15 || kind >= 1 && kind <= 4 || kind >= 10 && kind <= 12 || kind == 25 || kind == 26
+}
+
+/// Shows an alert and answers which of `buttons` was clicked, counted from 0.
+pub fn ask(title: str, text: str, buttons: [str]) -> u64 needs { AppKit } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let alert = AppKit.new(AppKit.alert_class())
+    defer AppKit.release(alert)
+    AppKit.set_message(alert, ns(title))
+    AppKit.set_details(alert, ns(text))
+    for b in buttons { let _ = AppKit.add_button(alert, ns(b)) }
+    AppKit.activate(AppKit.app(AppKit.app_class()), true)
+    (AppKit.run(alert) - 1000).to_u64()
+}
+
+pub enum Answer { Cancel, Remove, Save { server: Server, password: str } }
+
+priv const ROW: f64 = 30.0
+priv const LABEL: f64 = 130.0
+priv const FIELD: f64 = 250.0
+
+pub fn words_of(s: str) -> Vec<str> { s.replace(",", " ").replace("\n", " ").split(" ").filter({ x => !x.is_empty() }) }
+
+/// Lets someone fill in a server. It asks again until the profile is sound or they give up.
+/// `problem` also takes what only the caller knows, such as a name that's taken.
+pub fn edit_server(old: Server, is_new: bool, has_password: bool, problem: Server -> Option<str>) -> Answer needs { AppKit } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let labels = ["Name", "Gateway", "Port", "Username", "Password", "Health check host", "Static routes", "Certificate"]
+    let hints = ["Office", "vpn.example.com", "443", "", if has_password { "saved in the Keychain" } else { "" }, "the tunnel's far end", "10.20.30.0/24, …", "SHA-256, trusted on the first connection"]
+    let values = [old.name.clone(), old.host.clone(), "${old.port}", old.username.clone(), "", old.health_check_host.clone() ?? "", std.text.join(old.static_routes, ", "), old.cert()]
+    let boxes = [("Don't change routes or DNS", old.no_routes_dns), ("Connect at launch", old.auto_connect), ("Reconnect automatically", old.auto_reconnect)]
+    let high = (labels.len() + 1).to_f64() * ROW + 3.0 * 24.0
+
+    let form = AppKit.framed(AppKit.alloc(AppKit.view_class()), Box4 { x: 0.0, y: 0.0, w: LABEL + FIELD + 10.0, h: high })
+    defer AppKit.release(form)
+    let fields: Vec<Obj> = []
+    let y = high
+    for i in 0..labels.len() {
+        y -= ROW
+        add_label(form, labels[i], y)
+        let f = AppKit.framed(AppKit.alloc(if i == 4 { AppKit.secret_class() } else { AppKit.field_class() }), Box4 { x: LABEL + 10.0, y, w: FIELD, h: 24.0 })
+        AppKit.set_value(f, ns(values[i]))
+        AppKit.set_hint(f, ns(hints[i]))
+        AppKit.set_spoken(f, ns(labels[i]))
+        AppKit.add_view(form, f)
+        AppKit.release(f)
+        fields.push(f)
+    }
+    y -= ROW
+    add_label(form, "Icon", y)
+    let icons = AppKit.popup(AppKit.alloc(AppKit.popup_class()), Box4 { x: LABEL + 7.0, y: y - 1.0, w: FIELD, h: 26.0 }, false)
+    AppKit.set_spoken(icons, ns("Icon"))
+    for c in ICONS { AppKit.add_choice(icons, ns(c)) }
+    if !ICONS.to_vec().contains(old.icon_name()) { AppKit.add_choice(icons, ns(old.icon_name())) }
+    AppKit.choose(icons, ns(old.icon_name()))
+    AppKit.add_view(form, icons)
+    AppKit.release(icons)
+    let ticks: Vec<Obj> = []
+    for b in boxes {
+        y -= 24.0
+        let t = AppKit.checkbox(AppKit.button_class(), ns(b.0), .None, .None)
+        AppKit.set_frame(t, Box4 { x: LABEL + 10.0, y, w: FIELD, h: 20.0 })
+        AppKit.set_state(t, if b.1 { 1 } else { 0 })
+        AppKit.add_view(form, t)
+        ticks.push(t)
+    }
+    for i in 1..fields.len() { AppKit.set_next(fields[i - 1], fields[i]) }
+
+    let wrong = ""
+    while true {
+        let alert = AppKit.new(AppKit.alert_class())
+        defer AppKit.release(alert)
+        AppKit.set_message(alert, ns(if is_new { "Add Server" } else { "Edit ${old.name}" }))
+        AppKit.set_details(alert, ns(if wrong.is_empty() { "Changes apply the next time you connect." } else { wrong }))
+        let _ = AppKit.add_button(alert, ns("Save"))
+        let _ = AppKit.add_button(alert, ns("Cancel"))
+        if !is_new { let _ = AppKit.add_button(alert, ns("Remove…")) }
+        AppKit.set_accessory(alert, form)
+        AppKit.layout(alert)
+        AppKit.focus(AppKit.window(alert), if !is_new && !has_password { fields[4] } else { fields[0] })
+        AppKit.activate(AppKit.app(AppKit.app_class()), true)
+        let clicked = AppKit.run(alert)
+        if clicked == 1002 && ask("Remove \"${old.name}\"?", "Its saved password is deleted too.", ["Remove", "Cancel"]) == 0 { return .Remove }
+        if clicked == 1002 { continue }
+        if clicked != 1000 { return .Cancel }
+        let text = fields.map({ f => from_ns(AppKit.value(f)) })
+        let s = Server {
+            name: text[0].trim(), host: text[1].trim(), port: std.num.parse_i64(text[2].trim()) ?? -1, username: text[3].trim(),
+            health_check_host: filled(.Some(text[5].clone())), static_routes: words_of(text[6]), trusted_cert: filled(.Some(text[7].clone())),
+            icon: if AppKit.chosen(icons) is .Some(t) { .Some(from_ns(t)) } else { old.icon.clone() },
+            no_routes_dns: AppKit.state(ticks[0]) == 1, auto_connect: AppKit.state(ticks[1]) == 1, auto_reconnect: AppKit.state(ticks[2]) == 1,
+            ..old.clone()
+        }
+        if problem(s) is .Some(why) { wrong = why; continue }
+        return .Save { server: s, password: text[4].clone() }
+    }
+    .Cancel
+}
+
+priv fn add_label(form: Obj, text: str, y: f64) needs { AppKit } {
+    let l = AppKit.label(AppKit.field_class(), ns("$text:"))
+    // NSTextAlignmentRight, on Apple silicon.
+    AppKit.align(l, 2)
+    AppKit.set_frame(l, Box4 { x: 0.0, y: y + 3.0, w: LABEL, h: 18.0 })
+    AppKit.add_view(form, l)
+}

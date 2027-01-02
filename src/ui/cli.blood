@@ -1,0 +1,574 @@
+/// `fortibar <command>`: the same commands, words and exit codes as the Swift app's. It edits the config
+/// and the Keychain itself, and asks the running app over its socket to do the rest.
+namespace fortibar
+
+pub const VERSION: str = "2.0.0"
+
+priv const COMMANDS: [str; 21] = ["list", "ls", "status", "st", "connect", "up", "disconnect", "down", "logs", "log", "add", "edit", "remove", "rm", "show", "settings", "permission", "help", "--help", "-h", "version"]
+
+/// Whether the program was started as a command. macOS only passes "-…" arguments to an app, so any other
+/// word is one; an unknown one prints the usage instead of starting a second app.
+pub fn is_command(args: Vec<str>) -> bool { !args.is_empty() && (COMMANDS.to_vec().contains(args[0]) || args[0] == "--version" || !args[0].starts_with("-")) }
+
+/// Ends the command with this exit code. Its message was printed already.
+@derive(Copy) pub struct Exit { code: u8 }
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) }
+priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("fortibar: $text") }
+priv fn stop(code: u8, text: str) needs { std.sys.Stdio } fails { Exit } { warn(text); fail Exit { code } }
+priv fn misuse(text: str) needs { std.sys.Stdio } fails { Exit } { warn(text); say(USAGE); fail Exit { code: 2 } }
+
+priv fn width(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+priv fn pad(s: str, to: u64) -> str { let n = width(s); if n >= to { s.clone() } else { "$s${std.text.repeat(" ", to - n)}" } }
+priv fn same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+// Arguments
+
+priv const WITH_VALUE: [str; 14] = ["--name", "--host", "--port", "--user", "--username", "--cert", "--icon", "--route", "--add-route", "--remove-route", "--health-host", "--allow-multiple", "--openfortivpn-path", "--health-check"]
+priv const WITHOUT: [str; 14] = ["--password", "--password-stdin", "--no-routes-dns", "--routes-dns", "--clear-routes", "--auto-connect", "--no-auto-connect", "--auto-reconnect", "--no-auto-reconnect", "--no-cert", "--no-health-host", "--yes", "-y", "--json"]
+
+pub struct Options { pub words: Vec<str> = [], pub values: Vec<(str, str)> = [], pub flags: Vec<str> = [] }
+
+fn Options.all(o: Options, name: str) -> Vec<str> { o.values.filter({ v => v.0 == name }).map({ v => v.1.clone() }) }
+fn Options.value(o: Options, name: str) -> Option<str> { let v = o.all(name); if v.is_empty() { .None } else { .Some(v[v.len() - 1].clone()) } }
+fn Options.has(o: Options, name: str) -> bool { o.flags.contains(name) }
+
+/// Splits arguments up, or answers what is wrong: a typo like --auto-conect must not be ignored.
+pub fn parse_options(args: [str]) -> Options fails { Refused } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        let given: Option<str> = .None
+        if a.starts_with("--") && (try a.find("=")) is .Ok(at) { given = .Some(a[at + 1..].clone()); a = a[..at].clone() }
+        if WITH_VALUE.to_vec().contains(a) {
+            if given is .None && i < args.len() && !args[i].starts_with("--") { given = .Some(args[i].clone()); i += 1 }
+            let .Some(v) = given else { fail Refused { why: "$a needs a value" } }
+            o.values.push((if a == "--username" { "--user" } else { a }, v))
+        } else if WITHOUT.to_vec().contains(a) {
+            if given is .Some(_) { fail Refused { why: "$a does not take a value" } }
+            o.flags.push(a)
+        } else if a.starts_with("--") { fail Refused { why: "unknown option $a" } } else { o.words.push(a) }
+    }
+    o
+}
+
+priv fn options(args: [str]) -> Options needs { std.sys.Stdio } fails { Exit } {
+    parse_options(args) catch { Refused { why } => { stop(2, why)?; Options {} } }
+}
+
+/// The one server name an option list may have.
+priv fn one_word(o: Options, usage: str) -> str needs { std.sys.Stdio } fails { Exit } {
+    if o.words.is_empty() { misuse(usage)? }
+    if o.words.len() > 1 { misuse("unexpected argument \"${o.words[1]}\" (quote names with spaces)")? }
+    o.words[0].clone()
+}
+
+pub fn parse_switch(s: str) -> Option<bool> {
+    match std.text.ascii_lower_str(s) { "on" | "yes" | "true" | "1" => .Some(true), "off" | "no" | "false" | "0" => .Some(false), _ => .None }
+}
+
+// The running app
+
+/// Reads `state.json` without a socket round-trip.
+priv fn read_state(home: Home) -> Option<State> needs { std.sys.Fs } {
+    let s = std.json.decode<State>(std.sys.Fs.read_text(home.paths.state()) ?? "") ?? return .None
+    .Some(s)
+}
+
+/// What the app says about itself, or `None` when it isn't running.
+priv fn running(home: Home) -> Option<State> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let .Some(s) = read_state(home) else { return .None }
+    // A file that a crash left: then nobody answers.
+    if is_served(home.paths) { .Some(s) } else { .None }
+}
+
+/// Adaptive wait: starts at 1 ms so fast local transitions finish immediately, backing off to 50 ms.
+priv fn wait_step(mut ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    if ms < 50 { ms = std.num.min(ms * 2, 50) }
+}
+
+/// The app's state, after starting it in the background if need be.
+priv fn ensure_running(home: Home) -> Option<State> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if running(home) is .Some(s) { return .Some(s) }
+    if std.os.target() is .MacOs {
+        if run("/usr/bin/open", ["-g".clone(), "-b".clone(), APP_ID.clone()].to_vec(), 15).code != 0 { return .None }
+    } else {
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+        let child = std.sys.spawn_io(std.sys.command(std.sys.Process.self_path() ?? ""), options) ?? return .None
+        match move child.detach() { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child: c, error: _ } = move e; c.abort(); return .None } }
+    }
+    let by = std.sys.Clock.now() + 15_000_000_000
+    let ms: u64 = 2
+    while std.sys.Clock.now() < by {
+        wait_step(mut ms)
+        if running(home) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+/// Has the app do something. An app that is still starting gets a few seconds.
+priv fn command_app(home: Home, action: str, server: Option<str>) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    let by = std.sys.Clock.now() + 10_000_000_000
+    let ms: u64 = 2
+    while true {
+        match send(home.paths, action, server) {
+            .Done => return
+            .Failed { why } => stop(1, why)?
+            .Nobody => if running(home) is .None { stop(3, "FortiBar is not running")? }
+        }
+        if std.sys.Clock.now() >= by { break }
+        wait_step(mut ms)
+    }
+    stop(3, "FortiBar is running but does not accept commands (${home.paths.socket()})")?
+}
+
+priv fn names(of: Vec<Server>) -> str { std.text.join(of.map({ s => "\"${s.name}\"" }), ", ") }
+
+/// By id, by name, or by the only name that starts like that.
+pub fn find_server(all: Vec<Server>, query: str) -> Server fails { Refused } {
+    // An empty start would match every server.
+    if query.trim().is_empty() { fail Refused { why: "empty server name" } }
+    for s in all { if s.id == query { return s.clone() } }
+    for s in all { if same_name(s.name, query) { return s.clone() } }
+    let near = all.filter { s => std.text.lower(s.name).starts_with(std.text.lower(query)) }
+    if near.len() == 1 { return near[0].clone() }
+    if near.is_empty() { fail Refused { why: "no server matches \"$query\". Servers: ${names(all)}" } }
+    fail Refused { why: "\"$query\" is ambiguous: ${names(near)}" }
+}
+
+priv fn resolve(home: Home, query: str) -> Server needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    find_server(load_config(home.paths).servers, query) catch { Refused { why } => { stop(2, why)?; fail Exit { code: 2 } } }
+}
+
+priv fn tunnel_of(s: Option<State>, id: str) -> Option<TunnelState> {
+    let .Some(st) = s else { return .None }
+    for t in st.tunnels { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+// Commands
+
+@derive(std.Json)
+priv struct ListedServer {
+    auto_connect: bool, auto_reconnect: bool, health_check_host: Option<str>, host: str, id: str
+    @std.Json(omit_empty) last_error: Option<str>
+    name: str, no_routes_dns: bool, port: i64, state: str, static_routes: Vec<str>, username: str
+}
+
+@derive(std.Json)
+priv struct ShownServer {
+    auto_connect: bool, auto_reconnect: bool, has_password: bool, health_check_host: Option<str>, host: str, icon: str, id: str
+    @std.Json(omit_empty) interface: Option<str>
+    @std.Json(omit_empty) ip: Option<str>
+    name: str, no_routes_dns: bool, port: i64, state: str, static_routes: Vec<str>
+    @std.Json(omit_empty) trusted_cert: Option<str>
+    username: str
+}
+
+@derive(std.Json)
+priv struct ShownSettings { allow_multiple_connections: bool, config_file: str, health_check: bool, openfortivpn_path: str }
+
+priv fn say_json(text: str) needs { std.sys.Stdio } { say(std.json.format_pretty(text) ?? text) }
+
+priv fn list(home: Home, json: bool) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let all = load_config(home.paths).servers
+    let app = running(home)
+    if json {
+        let out = all.map { s => ListedServer {
+            id: s.id.clone(), name: s.name.clone(), host: s.host.clone(), port: s.port, username: s.username.clone(), no_routes_dns: s.no_routes_dns, static_routes: s.static_routes.clone(),
+            auto_connect: s.auto_connect, auto_reconnect: s.auto_reconnect, health_check_host: s.health_check_host.clone(),
+            state: if tunnel_of(app, s.id) is .Some(t) { t.state.clone() } else { "disconnected" },
+            last_error: if app is .Some(a) && a.errors.get_cloned(s.id) is .Some(e) { .Some(e.message) } else { .None },
+        } }
+        say_json(std.json.encode(out))
+        return
+    }
+    if all.is_empty() { say("No servers configured. Add one in the FortiBar menu or with fortibar add."); return }
+    let wide: u64 = 0
+    for s in all { wide = std.num.max(wide, width(s.name)) }
+    for s in all {
+        let flags: Vec<str> = []
+        if s.no_routes_dns { flags.push("no-routes/dns") }
+        if !s.static_routes.is_empty() { flags.push("routes: ${std.text.join(s.static_routes, ",")}") }
+        if s.auto_connect { flags.push("auto-connect") }
+        if s.auto_reconnect { flags.push("auto-reconnect") }
+        let state = if tunnel_of(app, s.id) is .Some(t) { t.state.clone() } else { "-" }
+        say("${pad(s.name, wide)}  ${pad(state, 13)}  ${pad("${s.host}:${s.port}", 22)}  ${std.text.join(flags, "  ")}".trim())
+    }
+    if app is .None { say("\n(FortiBar is not running)") }
+}
+
+priv fn status(home: Home, json: bool) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    let .Some(app) = running(home) else {
+        say(if json { "{\n  \"running\": false,\n  \"tunnels\": []\n}" } else { "FortiBar is not running" })
+        fail Exit { code: 3 }
+    }
+    if json { say_json(std.json.encode(app)); return }
+    if app.tunnels.is_empty() { say("No active tunnels"); return }
+    let wide: u64 = 0
+    for t in app.tunnels { wide = std.num.max(wide, width(t.name)) }
+    for t in app.tunnels {
+        let line = [pad(t.name, wide), pad(t.state, 13)].to_vec()
+        if t.since is .Some(s) { line.push(pad(clock_text(std.sys.Clock.wall().ns / 1_000_000_000 - from_iso(s)), 9)) }
+        if t.ip is .Some(ip) { line.push(pad(ip, 15)) }
+        if t.interface is .Some(n) { line.push(pad(n, 5)) }
+        if !t.routes.is_empty() { line.push("routes: ${std.text.join(t.routes, ",")}") }
+        say(std.text.join(line, "  ").trim())
+    }
+}
+
+priv fn connect(home: Home, query: str, wait: bool, seconds: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    let s = resolve(home, query)?
+    let app = ensure_running(home)
+    if app is .None { stop(3, "could not start FortiBar")? }
+    if tunnel_of(app, s.id) is .Some(t) && t.state == "connected" { say("${s.name} is already connected"); return }
+    let asked = std.sys.Clock.wall().ns / 1_000_000_000
+    let start = std.sys.Clock.now()
+    command_app(home, "connect", .Some(s.id.clone()))?
+    if !wait { return }
+    let seen = false
+    let ms: u64 = 1
+    let checks: u64 = 0
+    while true {
+        wait_step(mut ms)
+        checks += 1
+        let spent = (std.sys.Clock.now() - start) / 1_000_000_000
+        let cur = if checks % 32 == 0 { running(home) } else { read_state(home) }
+        let .Some(now) = cur else {
+            if !is_served(home.paths) { stop(3, "FortiBar quit")?; return }
+            continue
+        }
+        if tunnel_of(.Some(now.clone()), s.id) is .Some(t) {
+            seen = true
+            if t.state == "connected" {
+                let facts: Vec<str> = []
+                if t.ip is .Some(ip) { facts.push(ip.clone()) }
+                if t.interface is .Some(n) { facts.push(n.clone()) }
+                if !t.routes.is_empty() { facts.push("routes: ${std.text.join(t.routes, ",")}") }
+                say("Connected ${s.name}${if facts.is_empty() { "" } else { " (${std.text.join(facts, ", ")})" }}")
+                return
+            }
+        } else if now.errors.get_cloned(s.id) is .Some(e) && from_iso(e.date) >= asked - 1 { stop(1, "${s.name}: ${e.message}")? } else if seen || spent > 5 {
+            stop(1, "${s.name} did not connect, see: fortibar logs")?
+        }
+        if spent >= seconds { stop(1, "${s.name}: still not connected after ${seconds}s")? }
+    }
+}
+
+priv fn disconnect(home: Home, query: Option<str>, wait: bool) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    let .Some(app) = running(home) else { say("FortiBar is not running: nothing to disconnect"); return }
+    let ids = app.tunnels.map({ t => t.id.clone() })
+    if query is .Some(q) {
+        let s = resolve(home, q)?
+        if !ids.contains(s.id) { say("${s.name} is not connected"); return }
+        ids = [s.id.clone()].to_vec()
+        command_app(home, "disconnect", .Some(s.id.clone()))?
+    } else { command_app(home, "disconnect-all", .None)? }
+    if !wait { return }
+    let by = std.sys.Clock.now() + 15_000_000_000
+    let ms: u64 = 1
+    while std.sys.Clock.now() < by {
+        wait_step(mut ms)
+        let left = if read_state(home) is .Some(st) { st.tunnels.any({ t => ids.contains(t.id) }) } else { is_served(home.paths) }
+        if !left { say(if ids.is_empty() { "No active tunnels" } else { "Disconnected" }); return }
+    }
+    stop(1, "tunnels still up after 15s")?
+}
+
+/// Reads and saves the password that an option asks for. Answers whether there was one.
+priv fn take_password(o: Options, id: str) -> bool needs { Vault, std.sys.Process, std.sys.Stdio } fails { Exit } {
+    let password = ""
+    defer password.zeroize()
+    if o.has("--password-stdin") {
+        let b = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut b) ?? 0) > 0 && !b.view_of().to_vec().contains('\n') {}
+        let text = std.text.from_utf8_lossy(b.view_of())
+        let lines = text.lines()
+        // Windows ends lines with two characters.
+        password = if lines.is_empty() { "" } else { lines[0].replace("\r", "") }
+    } else if o.has("--password") {
+        if std.os.target() is .Windows { stop(2, "--password needs a Mac or Linux: use --password-stdin")? }
+        // The shell turns the echo off, and on again however it ends.
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", r#"exec 3<>/dev/tty || exit 1; trap 'stty echo <&3; echo >&3' EXIT; trap 'exit 1' INT TERM; stty -echo <&3; printf 'Password: ' >&3; IFS= read -r p <&3; printf %s "$p""#].to_vec().map({ x => x.clone() })
+        let options = std.sys.SpawnOptions { stdin: .Inherit, stderr: .Null, own_group: false, ..std.sys.SpawnOptions.piped() }
+        let r: Option<std.sys.Output> = try { std.sys.spawn_io(cmd, options)?.close()? }
+        if r is .Some(out) && out.status == (std.sys.Exit.Code { code: 0 }) { password = out.stdout.clone() } else { stop(1, "could not read the password (no terminal? use --password-stdin)")? }
+    } else { return false }
+    if password.is_empty() { stop(2, "empty password")? }
+    if !Vault.save(id, password) { stop(1, "could not save the password")? }
+    true
+}
+
+/// Saves a change, and has a running app read it. `Exit` if the disk says no.
+priv fn change(home: Home, edit: (mut Config) -> ()) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    if (try edit_config(home.paths, edit)) is .Err(_) { stop(1, "could not save ${home.paths.config()}")? }
+    if running(home) is .Some(_) { let _ = try command_app(home, "reload-config", .None) }
+}
+
+priv fn switch_of(o: Options, on: str, off: str, old: bool) -> bool { if o.has(off) { false } else if o.has(on) { true } else { old } }
+
+/// `old` with what the options say.
+pub fn apply(old: Server, o: Options) -> Server {
+    let s = old.clone()
+    if o.value("--name") is .Some(v) { s.name = v.trim() }
+    if o.value("--host") is .Some(v) { s.host = v }
+    if o.value("--port") is .Some(v) { s.port = std.num.parse_i64(v) ?? -1 }
+    if o.value("--user") is .Some(v) { s.username = v }
+    if o.value("--icon") is .Some(v) { s.icon = .Some(v) }
+    if o.value("--cert") is .Some(v) { s.trusted_cert = filled(.Some(v)) }
+    if o.has("--no-cert") { s.trusted_cert = .None }
+    if o.value("--health-host") is .Some(v) { s.health_check_host = filled(.Some(v)) }
+    if o.has("--no-health-host") { s.health_check_host = .None }
+    s.no_routes_dns = switch_of(o, "--no-routes-dns", "--routes-dns", s.no_routes_dns)
+    s.auto_connect = switch_of(o, "--auto-connect", "--no-auto-connect", s.auto_connect)
+    s.auto_reconnect = switch_of(o, "--auto-reconnect", "--no-auto-reconnect", s.auto_reconnect)
+    if !o.all("--route").is_empty() { s.static_routes = o.all("--route") }
+    if o.has("--clear-routes") { s.static_routes = [] }
+    for r in o.all("--add-route") { if !s.static_routes.contains(r) { s.static_routes.push(r.clone()) } }
+    let gone = o.all("--remove-route")
+    s.static_routes = s.static_routes.filter { r => !gone.contains(r) }
+    s
+}
+
+priv fn add(home: Home, o: Options) needs { Shell, Vault, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Exit } {
+    let named = o.value("--name") is .Some(_)
+    // `add My Server` without quotes would lose "Server".
+    if o.words.len() > (if named { 0u64 } else { 1 }) { misuse("unexpected argument \"${o.words[o.words.len() - 1]}\" (quote names with spaces)")? }
+    let name = if named { o.value("--name") ?? "" } else if o.words.is_empty() { "" } else { o.words[0].clone() }
+    if name.trim().is_empty() { misuse("add needs a name: fortibar add <name> --host <host> --user <user>")? }
+    if o.value("--host") is .None || o.value("--user") is .None { misuse("add needs --host and --user")? }
+    let s = apply(Server { id: new_id(), name: name.trim(), host: "", username: "", password: .None, trusted_cert: .None, icon: .Some("server.rack"), health_check_host: .None }, o)
+    if name_taken(load_config(home.paths), s) { stop(2, "a server named \"${s.name}\" already exists (use edit)")? }
+    if s.problem(.None) is .Some(why) { stop(2, why)? }
+    let has_password = take_password(o, s.id)?
+    if (try change(home, { mut c => c.servers.push(s.clone()) })) is .Err(e) { Vault.forget(s.id); fail e }
+    say("Added ${s.name}${if has_password { "" } else { " (no password yet: fortibar edit \"${s.name}\" --password)" }}")
+}
+
+priv fn edit(home: Home, o: Options) needs { Shell, Vault, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    let old = resolve(home, one_word(o, "edit needs a server: fortibar edit <server> [options]")?)?
+    let s = apply(old, o)
+    if s.problem(.Some(old.clone())) is .Some(why) { stop(2, why)? }
+    if name_taken(load_config(home.paths), s) { stop(2, "a server named \"${s.name}\" already exists")? }
+    let new_password = take_password(o, s.id)?
+    // A password in an old config file moves to the Keychain.
+    if filled(s.password) is .Some(plain) && (new_password || !Vault.read(s.id).is_empty() || Vault.save(s.id, plain)) { s.password = .None }
+    change(home) { mut c => for x in mut c.servers { if x.id == s.id { x = s.clone() } } }?
+    say("Updated ${s.name}")
+    let matters = new_password || s.host != old.host || s.port != old.port || s.username != old.username || s.trusted_cert != old.trusted_cert || s.no_routes_dns != old.no_routes_dns || s.static_routes != old.static_routes
+    if matters && tunnel_of(running(home), s.id) is .Some(_) { say("Note: ${s.name} is connected; connection changes apply on the next connect") }
+}
+
+priv fn remove(home: Home, o: Options) needs { Shell, Vault, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    let s = resolve(home, one_word(o, "remove needs a server: fortibar remove <server> [--yes]")?)?
+    if !o.has("--yes") && !o.has("-y") {
+        if !std.sys.Stdio.is_tty(0) { stop(2, "pass --yes to remove \"${s.name}\" non-interactively")? }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Remove \"${s.name}\" and its saved password? [y/N] "))
+        let b = std.bytes.Bytes.new()
+        let _ = try std.sys.Stdio.read_in(mut b)
+        let answer = std.text.lower(std.text.from_utf8_lossy(b.view_of())).trim()
+        if answer != "y" && answer != "yes" { say("Cancelled"); fail Exit { code: 1 } }
+    }
+    if tunnel_of(running(home), s.id) is .Some(_) { let _ = try disconnect(home, .Some(s.id.clone()), true) }
+    // The password goes only once the server really is gone.
+    change(home) { mut c => c.servers = c.servers.filter { x => x.id != s.id } }?
+    Vault.forget(s.id)
+    say("Removed ${s.name}")
+}
+
+priv fn show(home: Home, query: str, json: bool) needs { Vault, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let s = resolve(home, query)?
+    let t = tunnel_of(running(home), s.id)
+    let has_password = !Vault.read(s.id).is_empty()
+    let state = if t is .Some(x) { x.state.clone() } else { "disconnected" }
+    let ip: Option<str> = if t is .Some(x) { x.ip.clone() } else { .None }
+    let interface: Option<str> = if t is .Some(x) { x.interface.clone() } else { .None }
+    if json {
+        say_json(std.json.encode(ShownServer {
+            id: s.id.clone(), name: s.name.clone(), host: s.host.clone(), port: s.port, username: s.username.clone(), icon: s.icon_name(), no_routes_dns: s.no_routes_dns, static_routes: s.static_routes.clone(),
+            auto_connect: s.auto_connect, auto_reconnect: s.auto_reconnect, health_check_host: s.health_check_host.clone(), has_password, state, ip, interface, trusted_cert: s.trusted_cert.clone(),
+        }))
+        return
+    }
+    let now = [state].to_vec()
+    if ip is .Some(x) { now.push(x) }
+    if interface is .Some(x) { now.push(x) }
+    let rows = [
+        ("Name", s.name.clone()), ("ID", s.id.clone()), ("Gateway", "${s.host}:${s.port}"), ("User", s.username.clone()),
+        ("Password", if !has_password { "not set" } else if std.os.target() is .MacOs { "saved in Keychain" } else { "saved in the keyring" }),
+        ("Certificate", s.trusted_cert.clone() ?? "not pinned yet (trusted on first connect)"),
+        ("Routes/DNS", if s.no_routes_dns { "left untouched (--no-routes --no-dns)" } else { "managed by openfortivpn" }),
+        ("Static routes", if s.static_routes.is_empty() { "-" } else { std.text.join(s.static_routes, ", ") }),
+        ("Auto-connect", if s.auto_connect { "yes" } else { "no" }), ("Reconnect", if s.auto_reconnect { "automatically" } else { "no" }),
+        ("Health check", s.health_check_host.clone() ?? "the tunnel's far end"), ("State", std.text.join(now, ", ")),
+    ]
+    for r in rows { say("${pad("${r.0}:", 15)}${r.1}") }
+}
+
+priv fn settings(home: Home, o: Options) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Exit } {
+    for x in o.words { misuse("unexpected argument \"$x\"")? }
+    for x in o.flags { if x != "--json" { misuse("unexpected argument \"$x\"")? } }
+    // All of it is checked before any of it is saved.
+    let many: Option<bool> = if o.value("--allow-multiple") is .Some(v) { parse_switch(v) } else { .None }
+    if many is .None && o.value("--allow-multiple") is .Some(_) { misuse("--allow-multiple takes on or off")? }
+    let health: Option<bool> = if o.value("--health-check") is .Some(v) { parse_switch(v) } else { .None }
+    if health is .None && o.value("--health-check") is .Some(_) { misuse("--health-check takes on or off")? }
+    let path = o.value("--openfortivpn-path")
+    if path is .Some(p) && (!p.starts_with("/") || !is_executable(p)) { stop(2, "not an executable (absolute path needed): $p")? }
+    if many is .Some(_) || health is .Some(_) || path is .Some(_) {
+        change(home) { mut c =>
+            c.allow_multiple_connections = many ?? c.allow_multiple_connections
+            c.health_check = health ?? c.health_check
+            if path is .Some(p) { c.openfortivpn_path = p.clone() }
+        }?
+    }
+    let c = load_config(home.paths)
+    if o.has("--json") {
+        say_json(std.json.encode(ShownSettings { allow_multiple_connections: c.allow_multiple_connections, config_file: home.paths.config(), health_check: c.health_check, openfortivpn_path: c.openfortivpn_path.clone() }))
+        return
+    }
+    say("${pad("Allow multiple connections:", 29)}${if c.allow_multiple_connections { "on" } else { "off" }}")
+    say("${pad("Tunnel health check:", 29)}${if c.health_check { "on" } else { "off" }}")
+    say("${pad("openfortivpn:", 29)}${c.openfortivpn_path}")
+    say("${pad("Config file:", 29)}${home.paths.config()}")
+}
+
+priv fn permission_command(home: Home, args: [str]) needs { Shell, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Exit } {
+    // A typo must not look like a successful check.
+    let what = if args.is_empty() { "status" } else { args[0].clone() }
+    if args.len() > 1 || what != "status" && what != "install" && what != "update" { misuse("permission takes status, install, update or nothing")? }
+    let binary = find_openfortivpn(load_config(home.paths).openfortivpn_path)
+    if what != "status" {
+        let .Some(b) = binary else { stop(1, "${vpn_name()} not found")?; return }
+        try { install_helper(b)? } catch { Refused { why } => stop(1, if why.is_empty() { "Cancelled" } else { why })? }
+    }
+    let p = permission(home.helper, binary)
+    say("Permission: ${match p {
+        .Ready => "ok (${helper_dir()})"
+        .Changed => "ok, but a different openfortivpn is installed: run fortibar permission update to use it"
+        .Outdated => "set up by an earlier version: run fortibar permission update"
+        .NoBinary => "${vpn_name()} not found"
+        _ => "not set up: run fortibar permission install"
+    }}")
+    if !p.is_usable() { fail Exit { code: 1 } }
+}
+
+priv fn logs(home: Home, o: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Exit } {
+    let follow = false
+    let lines = "50"
+    let i: u64 = 0
+    while i < o.len() {
+        match o[i] {
+            "-f" | "--follow" => follow = true
+            "-n" if i + 1 < o.len() => { i += 1; lines = o[i].clone() }
+            _ => misuse("unexpected argument \"${o[i]}\"")?
+        }
+        i += 1
+    }
+    let count: Option<u64> = try std.num.parse_u64(lines)
+    if count is .None { misuse("-n takes a number of lines")? }
+    if !(std.sys.Fs.exists(home.paths.log) ?? false) { say("No log yet (${home.paths.log})"); return }
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "/usr/bin/tail" } else { "tail" })
+    if std.os.target() is .Windows {
+        cmd = std.sys.command("powershell")
+        cmd.args = ["-NoProfile".clone(), "-Command".clone(), "Get-Content -Encoding UTF8 -Tail $lines ${if follow { "-Wait " } else { "" }}-LiteralPath '${home.paths.log.replace("'", "''")}'"].to_vec()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let _ = try std.sys.Process.run_status(cmd)
+        return
+    }
+    cmd.args = ["-n".clone(), lines].to_vec()
+    if follow { cmd.args.push("-F") }
+    cmd.args.push(home.paths.log.clone())
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if (try std.sys.Process.run_status(cmd)) is .Err(_) { stop(1, "could not run tail")? }
+}
+
+/// Runs a command and answers its exit code: 0 done, 1 failed, 2 wrong usage or unknown server, 3 no app.
+pub fn run_command(home: Home, args: Vec<str>) -> u8
+    needs { Shell, Vault, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+{
+    try { dispatch(home, args[0], args.view_of()[1..])?; 0 } catch { Exit { code } => code }
+}
+
+priv fn dispatch(home: Home, command: str, rest: [str])
+    needs { Shell, Vault, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { Exit }
+{
+    let json = rest.to_vec().contains("--json")
+    let wait = !rest.to_vec().contains("--no-wait")
+    // What is left for the commands that take only these.
+    let words = rest.to_vec().filter { a => a != "--json" && a != "--no-wait" && a != "--all" }
+    match command {
+        "list" | "ls" => list(home, json)
+        "status" | "st" => status(home, json)?
+        "connect" | "up" => {
+            let seconds: f64 = 45.0
+            if words.find_index({ a => a == "--timeout" }) is .Some(i) {
+                seconds = if i + 1 < words.len() { std.num.parse_f64(words[i + 1]) ?? -1.0 } else { -1.0 }
+                if !(seconds > 0.0 && seconds <= 86400.0) { misuse("--timeout takes a number of seconds (up to 86400)")? }
+                words.truncate(i)
+            }
+            if words.is_empty() { misuse("connect needs a server name")? }
+            connect(home, words[0], wait, std.num.max(seconds.to_u64(), 1))?
+        }
+        "disconnect" | "down" => {
+            let all = rest.to_vec().contains("--all") || !words.is_empty() && words[0] == "all"
+            if !all && words.is_empty() { misuse("disconnect needs a server name or --all")? }
+            disconnect(home, if all { .None } else { .Some(words[0].clone()) }, wait)?
+        }
+        "add" => add(home, options(rest)?)?
+        "edit" => edit(home, options(rest)?)?
+        "remove" | "rm" => remove(home, options(rest)?)?
+        "show" => { if words.is_empty() { misuse("show needs a server")? }; show(home, words[0], json)? }
+        "settings" => settings(home, options(rest)?)?
+        "permission" => permission_command(home, rest)?
+        "logs" | "log" => logs(home, rest)?
+        "version" | "--version" => say("fortibar $VERSION")
+        "help" | "--help" | "-h" => say(USAGE)
+        _ => misuse("unknown command \"$command\"")?
+    }
+}
+
+priv const USAGE: str = r#"usage: fortibar <command> [options]
+
+  list [--json]                       servers and their state
+  status [--json]                     active tunnels (time, IP, interface, routes);
+                                      exits 3 when the app is not running
+  connect <server> [--no-wait] [--timeout s]
+                                      connect; waits until the tunnel is up
+  disconnect <server> | --all [--no-wait]
+  logs [-n lines] [-f]                tunnel log (openfortivpn output)
+
+  show <server> [--json]              server details
+  add <name> --host <host> --user <user> [server options]
+  edit <server> [server options] [--name <new name>]
+  remove <server> [--yes]             also deletes the saved password
+  settings [--allow-multiple on|off] [--health-check on|off] [--openfortivpn-path <path>] [--json]
+  permission [status|install|update]  root helper and its sudo rule
+  version
+
+Server options:
+  --host <host>  --port <port>  --user <user>  --icon <sf symbol>
+  --cert <sha256> | --no-cert         pin the gateway certificate (default: trusted on first connect)
+  --password                          prompt for the password (saved in the Keychain)
+  --password-stdin                    read the password from stdin
+  --no-routes-dns | --routes-dns      pass --no-routes --no-dns (secondary tunnel)
+  --route <cidr>                      static route via the tunnel (repeatable; edit: replaces)
+  --add-route <cidr> --remove-route <cidr> --clear-routes
+  --auto-connect | --no-auto-connect  connect when FortiBar starts
+  --auto-reconnect | --no-auto-reconnect
+                                      reconnect when the tunnel drops, until disconnected
+  --health-host <host> | --no-health-host
+                                      host inside the tunnel that the health check pings
+                                      (default: the tunnel's far end)
+
+<server> is a name, a unique name prefix (case-insensitive) or an id.
+Commands run through the FortiBar app, which is started in the background if needed.
+Exit codes: 0 ok, 1 failed, 2 usage / unknown server, 3 app not running
+(status and status --json; connect when the app cannot be started)."#

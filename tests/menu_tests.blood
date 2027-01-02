@@ -1,0 +1,117 @@
+namespace fortibar
+
+const NOON: i64 = 1_800_000_000
+
+fn shown(v: View, mut did: Vec<Action>) -> str { menubar.look({ mut bar => draw(mut bar, v, NOON, 0, mut did) }).show() }
+
+fn view_of_two() -> View {
+    let b = sample_server("b")
+    b.name = "Branch"
+    View { config: Config { servers: [sample_server("a"), b].to_vec() }, permission: .Ready, with_password: ["a".clone()].to_vec() }
+}
+
+fn card(id: str, name: str, phase: str) -> Card {
+    Card { id: id.clone(), name: name.clone(), phase: phase.clone(), waits: false, since: .Some(NOON - 3600), ip: .Some("10.0.0.5"), iface: .Some("ppp0"), routes: [], rx: 3 * 1024 * 1024, tx: 2048, health: .Good { ms: 12.0 } }
+}
+
+/// What a click on the row called `path` asks for.
+fn click(v: View, path: str) -> Vec<Action> {
+    let did: Vec<Action> = []
+    let _ = menubar.press(path) { mut bar => draw(mut bar, v, NOON, 0, mut did) }
+    did
+}
+
+test "the menu offers each server what it needs" {
+    let v = view_of_two()
+    let did: Vec<Action> = []
+    let text = shown(v, mut did)
+    assert did.is_empty()
+    assert text.contains("Not connected") && text.contains("Connect Office") && text.contains("Branch: Add Password…")
+    assert click(v, "start a") == [Action.Connect { id: "a" }].to_vec()
+    assert click(v, "start b") == [Action.Edit { id: "b" }].to_vec()
+    assert click(v, "Add Server…") == [Action.Add].to_vec()
+    assert click(v, "Quit FortiBar") == [Action.Quit].to_vec()
+    assert click(v, "Settings > Allow Multiple Connections") == [Action.AllowMultiple { on: true }].to_vec()
+    assert click(v, "Settings > Check Tunnel Health") == [Action.HealthCheck { on: false }].to_vec()
+}
+
+test "a tunnel shows its facts and can be stopped" {
+    let v = view_of_two()
+    v.cards = [card("a", "Office", "connected")].to_vec()
+    let did: Vec<Action> = []
+    let text = shown(v, mut did)
+    assert text.contains("Office: connected since 07:00 · 12 ms")
+    assert text.contains("10.0.0.5 · ppp0 · ↓ 3.0 MB  ↑ 2 KB")
+    assert !text.contains("Connect Office")
+    assert click(v, "stop a") == [Action.Disconnect { id: "a" }].to_vec()
+    v.cards[0].health = .Unresponsive
+    assert shown(v, mut did).contains("not responding")
+}
+
+test "a missing permission is offered first" {
+    let v = view_of_two()
+    v.permission = .Outdated
+    let did: Vec<Action> = []
+    assert shown(v, mut did).contains("Update Permission…")
+    assert click(v, "permission") == [Action.SetUpPermission].to_vec()
+    v.permission = .Unknown
+    assert !shown(v, mut did).contains("Permission…")
+}
+
+test "an older connection shows its day" {
+    assert since_text(NOON - 2 * 86400, NOON, 0) == "since 13 Jan 08:00"
+}
+
+test "the icon is the F with its node" {
+    let warning = icon(.Warning)
+    assert warning[(14 * SIDE + 29) * 4 + 3] > 220
+    assert warning[(20 * SIDE + 29) * 4 + 3] < 100
+    // How solid the pixel at a point is, with y from the top.
+    for node in [Node.Open, Node.Half, Node.Filled] {
+        let p = icon(node)
+        assert p.len() == SIDE * SIDE * 4
+        assert p[(18 * SIDE + 7) * 4 + 3] > 230 && p[3] == 0
+        assert (p[(18 * SIDE + 31) * 4 + 3] > 230) == (node is .Filled)
+        assert (p[(18 * SIDE + 28) * 4 + 3] > 230) == !(node is .Open)
+    }
+}
+
+test "options are split up, and typos refused" {
+    let o = parse_options(["Office", "--host=vpn.example.com", "--username", "me", "--route", "10.0.0.0/8", "--route", "10.1.0.0/16", "-y"])?
+    assert o.words == ["Office".clone()].to_vec() && o.value("--host") == .Some("vpn.example.com".clone()) && o.value("--user") == .Some("me".clone())
+    assert o.all("--route").len() == 2 && o.has("-y")
+    for bad in [["x", "--auto-conect"], ["x", "--host"], ["--host", "--user"], ["x", "--auto-connect=yes"]] { assert (try parse_options(bad)) is .Err(_) }
+}
+
+test "editing changes only what the options say" {
+    let s = sample_server("a")
+    s.static_routes = ["10.0.0.0/8".clone(), "10.1.0.0/16".clone()].to_vec()
+    s.trusted_cert = .Some(DIGEST)
+    let t = apply(s, parse_options(["--remove-route", "10.0.0.0/8", "--add-route", "10.2.0.0/16", "--no-cert", "--auto-connect", "--port", "x"])?)
+    assert t.static_routes == ["10.1.0.0/16".clone(), "10.2.0.0/16".clone()].to_vec()
+    assert t.trusted_cert is .None && t.auto_connect && t.port == -1 && t.host == s.host && t.id == s.id
+}
+
+test "servers by id, name or the start of one" {
+    let all = view_of_two().config.servers
+    let c = sample_server("c")
+    c.name = "Brand"
+    all.push(c)
+    assert find_server(all, "b")?.name == "Branch"
+    assert find_server(all, "OFFICE")?.id == "a"
+    assert find_server(all, "off")?.id == "a"
+    assert find_server(all, "branc")?.id == "b"
+    for bad in ["bra", "x", "", " "] { assert (try find_server(all, bad)) is .Err(_) }
+}
+
+test "commands and app arguments" {
+    assert is_command(["list".clone()].to_vec()) && is_command(["typo".clone()].to_vec()) && is_command(["--help".clone()].to_vec())
+    assert !is_command([]) && !is_command(["-NSDocumentRevisionsDebugMode".clone(), "YES".clone()].to_vec())
+}
+
+test "what the helper gets on stdin" {
+    let s = sample_server("a")
+    assert openfortivpn_config(s, "p = w") == "host = vpn.example.com\nport = 443\nusername = me\npassword = p = w\n"
+    s.trusted_cert = .Some(DIGEST)
+    assert openfortivpn_config(s, "x").ends_with("trusted-cert = $DIGEST\n")
+}

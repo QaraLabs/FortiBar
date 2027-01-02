@@ -1,0 +1,152 @@
+/// Servers and settings: the same config.json as the Swift app, read and written either way.
+namespace fortibar
+
+pub const APP_ID: str = "com.romanvassilchenko.FortiBar"
+pub const ICONS: [str; 8] = ["server.rack", "building.2", "briefcase", "house", "cloud", "lock.shield", "network", "desktopcomputer"]
+
+@derive(std.Json, std.Eq)
+pub struct Server {
+    /// Missing in a hand-written file: `Config.parse` then derives a stable one.
+    pub id: str = ""
+    pub name: str
+    pub host: str
+    pub port: i64 = 443
+    pub username: str
+    /// Only in old files. Never written back once the Keychain has it.
+    @std.Json(omit_empty) pub password: Option<str>
+    @std.Json(omit_empty) pub trusted_cert: Option<str>
+    @std.Json(omit_empty) pub icon: Option<str>
+    /// Pass `--no-routes --no-dns`.
+    pub no_routes_dns: bool = false
+    @std.Json(omit_empty) pub static_routes: Vec<str> = []
+    pub auto_connect: bool = false
+    pub auto_reconnect: bool = false
+    /// Host inside the tunnel that the health check pings. `None`: the tunnel's far end.
+    @std.Json(omit_empty) pub health_check_host: Option<str>
+}
+
+@derive(std.Json, std.Eq)
+pub struct Config {
+    pub servers: Vec<Server> = []
+    /// openconnect on Windows. The place doesn't have to exist: the usual ones are tried too.
+    pub openfortivpn_path: str = "/opt/homebrew/bin/openfortivpn"
+    pub allow_multiple_connections: bool = false
+    pub health_check: bool = true
+}
+
+/// The text of an optional setting, with a blank one counting as not set.
+pub fn filled(s: Option<str>) -> Option<str> {
+    let .Some(t) = s else { return .None }
+    let out = t.trim()
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn Server.cert(s: Server) -> str { s.trusted_cert.clone() ?? "" }
+pub fn Server.icon_name(s: Server) -> str { s.icon.clone() ?? "server.rack" }
+
+/// Only routes that pass the check are ever handed to /sbin/route.
+pub fn Server.routes(s: Server) -> Vec<str> { s.static_routes.filter { r => is_cidr(r) } }
+
+pub fn Config.server(c: Config, id: str) -> Option<Server> {
+    let .Some(i) = c.servers.find_index({ s => s.id == id }) else { return .None }
+    .Some(c.servers[i].clone())
+}
+
+pub fn Config.parse(text: str) -> Config fails { std.json.Bad } {
+    let c = std.json.decode<Config>(text)?
+    let seen: Vec<str> = []
+    for s in mut c.servers {
+        if s.id.is_empty() { s.id = derived_id(s.name, s.host, s.port, s.username) }
+        // Two profiles with one id would share a password and a tunnel.
+        let id = s.id.clone()
+        let n: u64 = 2
+        while seen.contains(id) { id = "${s.id}-$n"; n += 1 }
+        seen.push(id.clone())
+        s.id = id
+        s.health_check_host = filled(s.health_check_host)
+    }
+    c
+}
+
+pub fn Config.show(c: Config) -> str {
+    "${std.json.format_pretty(std.json.encode(c)) ?? std.json.encode(c)}\n"
+}
+
+/// 16 bytes in the form of a UUID.
+pub fn uuid_text(bytes: [u8]) -> str {
+    let hex = std.text.ascii_upper_str(std.text.to_hex(bytes[..16].to_vec()))
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// The id of a profile written without one. It must match the Swift app's, or the saved password is lost.
+pub fn derived_id(name: str, host: str, port: i64, username: str) -> str {
+    uuid_text(std.crypto.sha256(std.bytes.of_str("$name\0$host\0$port\0$username")))
+}
+
+pub fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        let n: u32 = c
+        if n < 32 || n >= 127 && n < 160 || n == 0x2028 || n == 0x2029 { return true }
+    }
+    false
+}
+
+/// A line break of any kind, or a NUL.
+pub fn has_break(s: str) -> bool {
+    for c in s.chars() {
+        let n: u32 = c
+        if n == 0 || n >= 10 && n <= 13 || n == 0x85 || n == 0x2028 || n == 0x2029 { return true }
+    }
+    false
+}
+
+priv fn digits(s: str) -> bool { !s.is_empty() && std.bytes.of_str(s).all({ b => b >= '0' && b <= '9' }) }
+
+/// `a.b.c.d/n` in plain decimal. No leading zeros: /sbin/route reads "010" as octal.
+pub fn is_cidr(s: str) -> bool {
+    let halves = s.split("/")
+    if halves.len() != 2 || !is_number(halves[1], 32) { return false }
+    let parts = halves[0].split(".")
+    parts.len() == 4 && parts.all({ p => is_number(p, 255) })
+}
+
+priv fn is_number(s: str, most: u64) -> bool {
+    digits(s) && s.len() <= 3 && (s.len() == 1 || !s.starts_with("0")) && (std.num.parse_u64(s) ?? std.u64.MAX) <= most
+}
+
+/// A host name or IPv4 address. It may be handed to /sbin/ping as an argument.
+pub fn is_host(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    let b = std.bytes.of_str(s)
+    b.all({ c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' }) && std.text.is_ascii_alnum(b[0]) && std.text.is_ascii_alnum(b[b.len() - 1])
+}
+
+pub fn is_sha256(s: str) -> bool { s.len() == 64 && std.bytes.of_str(s).all({ b => std.text.is_ascii_hexdigit(b) }) }
+
+/// A certificate as openconnect names it: the SHA-256 of its public key.
+pub fn is_pin(s: str) -> bool {
+    s.starts_with("pin-sha256:") && s.len() == 55 && std.bytes.of_str(s[11..]).all({ b => std.text.is_ascii_alnum(b) || b == '+' || b == '/' || b == '=' })
+}
+
+/// What is wrong with a profile, or `None`. `old` is the profile being edited, whose icon stays allowed.
+/// Host, user and certificate become `key = value` lines of a config that root reads, so no line breaks.
+pub fn Server.problem(s: Server, old: Option<Server>) -> Option<str> {
+    if s.name.trim().is_empty() { return .Some("Name cannot be empty") }
+    if has_control(s.name) { return .Some("Name cannot contain control characters") }
+    if s.host.is_empty() || has_control(s.host) || s.host.contains(" ") || s.host.contains("\u{a0}") { return .Some("Host cannot be empty or contain spaces") }
+    if s.host.starts_with("-") { return .Some("Host cannot start with \"-\"") }
+    if s.port < 1 || s.port > 65535 { return .Some("Port must be a number between 1 and 65535") }
+    if s.username.trim().is_empty() { return .Some("Username cannot be empty") }
+    if has_control(s.username) { return .Some("Username cannot contain control characters") }
+    let windows = std.os.target() is .Windows
+    if !s.cert().is_empty() && !(if windows { is_pin(s.cert()) } else { is_sha256(s.cert()) }) {
+        return .Some(if windows { "Certificate must be pin-sha256: and 44 characters, or empty" } else { "Certificate must be a SHA-256 digest (64 hex digits), or empty" })
+    }
+    for r in s.static_routes { if !is_cidr(r) { return .Some("Invalid route \"$r\" — use CIDR notation like 10.20.30.0/24") } }
+    if s.health_check_host is .Some(h) && !is_host(h) { return .Some("Health check host must be a host name or an IPv4 address") }
+    if s.icon is .Some(i) {
+        let kept = if old is .Some(o) { o.icon == s.icon } else { false }
+        if !kept && !ICONS.to_vec().contains(i) { return .Some("Unknown icon \"$i\": choose one of ${std.text.join(ICONS.to_vec(), ", ")}") }
+    }
+    .None
+}

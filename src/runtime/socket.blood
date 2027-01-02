@@ -1,0 +1,163 @@
+/// The command line's way into the app: one JSON line each way, as in the Swift app.
+///
+/// On a Mac and on Linux it's a Unix socket (0600) in a private folder (0700), and both ends check who is
+/// at the other. Windows gets a port that only this computer reaches. Anyone on it can connect there, so a
+/// request has to carry the token from a file in the user's own folder.
+namespace fortibar
+
+@derive(std.Json, std.Eq)
+pub struct Request { pub action: str, @std.Json(omit_empty) pub server: Option<str>, @std.Json(omit_empty) pub token: str = "" }
+@derive(std.Json, std.Eq)
+pub struct Response { pub ok: bool, @std.Json(omit_empty) pub error: Option<str> }
+
+priv const LONGEST: u64 = 65536
+
+@target(os: "macos", os: "linux")
+pub shareable extern service Posix {
+    priv fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+    priv fn make_pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+}
+
+/// Index of the first `needle` byte in `b`, or `None`.
+pub fn find_byte(b: [u8], needle: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Reads up to a line break. `None` for a peer that says nothing in `seconds`, or too much.
+priv fn read_line(fd: std.os.Fd, seconds: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller: Option<std.sys.Poller> = .None
+    defer if poller.take() is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
+    let events: Vec<std.sys.PollEvent> = []
+    let by = std.sys.Clock.now() + seconds * 1_000_000_000
+    let b = std.bytes.Bytes.new()
+    while b.len() <= LONGEST {
+        let now = std.sys.Clock.now()
+        // One deadline for all of it also stops a peer that trickles.
+        if now >= by { return .None }
+        let n: u64 = std.sys.Net.recv(fd, mut b) catch {
+            std.sys.IoError { kind, path } => if kind is .WouldBlock { std.u64.MAX } else { fail std.sys.io(kind, path) }
+        }
+        if n == std.u64.MAX {
+            if poller is .None {
+                let p = std.sys.Poll.open()?
+                std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+                poller = .Some(move p)
+            }
+            if poller.take() is .Some(p) {
+                let w = try std.sys.Poll.wait(mut p, mut events, .Some(by - now))
+                poller = .Some(move p)
+                let _ = w?
+            }
+            continue
+        }
+        let view = b.view_of()
+        if find_byte(view, '\n') is .Some(at) { return .Some(std.text.from_utf8_lossy(view[..at])) }
+        if n == 0 { return if view.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(view)) } }
+    }
+    .None
+}
+
+/// Processes one request line and writes the JSON response to `fd`.
+pub fn respond_line(fd: std.os.Fd, text: str, token: str, act: Request -> str) needs { std.sys.Net } {
+    let why = if (try std.json.decode<Request>(text)) is .Ok(r) { if r.token == token { act(r) } else { "wrong token" } } else { "invalid request" }
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(Response { ok: why.is_empty(), error: filled(.Some(why)) })}\n"))
+}
+
+/// Serves one client. `act` answers a request with what is wrong with it, or nothing.
+pub fn serve(move fd: std.os.Fd, token: str, act: Request -> str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let line: Option<str> = read_line(fd, 5) ?? .None
+    let .Some(text) = line else { return }
+    respond_line(fd, text, token, act)
+}
+
+priv fn is_ours(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    if (try std.os.unix_peer(fd)) is .Ok(p) { std.os.current_euid() == .Some(p.uid()) } else { false }
+}
+
+/// The next client that waits at `listener`, unless it's someone else.
+pub fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Net } {
+    if std.os.target() is .Windows { return if (try std.sys.Net.accept(listener)) is .Ok(fd) { .Some(move fd) } else { .None } }
+    while (try std.os.unix_accept(listener)) is .Ok(fd) {
+        if is_ours(fd) { return .Some(move fd) }
+        std.os.close_quiet(move fd)
+    }
+    .None
+}
+
+/// What the app listens at, and the token it wants: none where the system says who is calling.
+pub struct Door { pub fd: std.os.Fd, pub token: str }
+
+/// Opens the socket. Call it only if nothing serves it: a file that is left from a crash is replaced.
+pub fn listen(p: Paths) -> Door needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all(p.dir)?
+    if std.os.target() is .Windows {
+        let token = std.text.to_hex(std.sys.Random.bytes(32)?)
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.write_text(p.socket(), "${std.sys.Net.local_port(fd)?} $token")?
+        return Door { fd: move fd, token }
+    }
+    provide { std.mem.Arena } { let _ = Posix.chmod(std.ffi.CStr.from_str(p.dir) catch { std.Malformed { .. } => c"" }, 0o700) }
+    let _ = try std.sys.Fs.remove(p.socket())
+    let fd = std.os.unix_listen_with_mode(p.socket(), 16, 0o600)?
+    errdefer std.os.close_quiet(move fd)
+    std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+    Door { fd: move fd, token: "" }
+}
+
+pub enum Sent {
+    Done
+    /// Nothing listens: the app isn't running, or is still starting.
+    Nobody
+    Failed { why: str }
+}
+
+pub fn send(p: Paths, action: str, server: Option<str>) -> Sent needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        let parts = (std.sys.Fs.read_text(p.socket()) ?? "").split(" ")
+        let port = std.num.parse_u64(parts[0]) ?? 0
+        if parts.len() != 2 || port == 0 || port > 65535 { return .Nobody }
+        return match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) {
+            .Ok(fd) => converse(move fd, Request { action: action.clone(), server: server.clone(), token: parts[1].clone() })
+            .Err(_) => .Nobody
+        }
+    }
+    match try std.os.unix_connect(p.socket()) {
+        .Err(e) => if e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED { .Nobody } else { .Failed { why: "cannot connect to ${p.socket()}: error ${e.code}" } }
+        .Ok(fd) => {
+            if !is_ours(fd) { std.os.close_quiet(move fd); return .Failed { why: "${p.socket()} belongs to another user" } }
+            converse(move fd, Request { action: action.clone(), server: server.clone() })
+        }
+    }
+}
+
+priv fn converse(move fd: std.os.Fd, r: Request) -> Sent needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(r)}\n"))) is .Err(_) { return .Failed { why: "could not send the command to FortiBar" } }
+    let line: Option<str> = read_line(fd, 10) ?? .None
+    let .Some(text) = line else { return .Failed { why: "FortiBar did not answer" } }
+    let a = std.json.decode<Response>(text) ?? return .Failed { why: "invalid response from FortiBar" }
+    if a.ok { .Done } else { .Failed { why: a.error ?? "FortiBar refused the command" } }
+}
+
+/// Whether an app answers there, this one or the Swift one.
+pub fn is_served(p: Paths) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if std.os.target() is .Windows { return !(send(p, "hello", .None) is .Nobody) }
+    // On Unix, a successful connect proves a live process listens on the socket (stale files get ECONNREFUSED).
+    match try std.os.unix_connect(p.socket()) {
+        .Ok(fd) => {
+            let ours = is_ours(fd)
+            std.os.close_quiet(move fd)
+            ours
+        }
+        .Err(_) => false
+    }
+}

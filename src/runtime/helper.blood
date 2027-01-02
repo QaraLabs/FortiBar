@@ -1,0 +1,424 @@
+/// What runs as root. On a Mac and on Linux that's a small script behind one sudo rule. On a Mac it's the
+/// Swift app's, byte for byte, so either app can use the one that is installed.
+///
+/// Windows has no sudo, and a rule that let this program run as administrator without a question would let
+/// any program of the user do so by replacing it. So there the app itself is started as administrator,
+/// with the system's question, and starts openconnect.
+namespace fortibar
+
+pub const HELPER_DIR: str = "/Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar"
+pub const HELPER: str = "/Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar/fortibar-helper"
+pub const RULE_PATH: str = "/etc/sudoers.d/fortibar"
+/// Raise it when `HELPER_SCRIPT` changes, in the script too: other versions then show Update.
+pub const HELPER_VERSION: str = "fortibar-helper 1"
+/// What `stop` answers for a pid that isn't one of ours.
+pub const REFUSED: i64 = 3
+
+/// Run as root through sudo. Nothing reaches openfortivpn, pppd, route or kill without passing its checks.
+pub const HELPER_SCRIPT: str = r#"#!/bin/sh
+# FortiBar helper: run as root through sudo (/etc/sudoers.d/fortibar). Installed by FortiBar,
+# Settings > Permission. Checks every argument itself: the sudo rule allows any.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+dir=/Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar
+
+die() { echo "fortibar-helper: $1" >&2; exit "${2:-2}"; }
+# Printable characters only (no line breaks), then an extended regex
+valid() {
+    case "$1" in *[![:print:]]*|'') return 1 ;; esac
+    printf '%s\n' "$1" | LC_ALL=C /usr/bin/grep -Eq "$2"
+}
+
+case "${1:-}" in
+version)
+    [ $# -eq 1 ] || die "usage: version"
+    echo "fortibar-helper 1"
+    ;;
+connect)
+    shift
+    case "$*" in
+        '') flags= ;;
+        '--no-routes --no-dns') flags='--no-routes --no-dns' ;;
+        *) die "connect takes no options but --no-routes --no-dns" ;;
+    esac
+    conf=$(/usr/bin/head -c 16384)
+    if printf '%s\n' "$conf" | LC_ALL=C /usr/bin/grep -Evq '^(host|port|username|password|trusted-cert) = .*$'; then
+        die "unsupported line in the configuration"
+    fi
+    printf '%s\n' "$conf" | LC_ALL=C /usr/bin/grep -q '^host = ' || die "no host in the configuration"
+    # Homebrew's OpenSSL config (it can load modules) and CA store are writable by the user
+    OPENSSL_CONF="$dir/openssl.cnf"
+    OPENSSL_MODULES="$dir/lib"
+    SSL_CERT_FILE=/etc/ssl/cert.pem
+    SSL_CERT_DIR=/etc/ssl/certs
+    export OPENSSL_CONF OPENSSL_MODULES SSL_CERT_FILE SSL_CERT_DIR
+    # exec: sudo relays SIGTERM straight to openfortivpn, which then restores routes and DNS
+    exec "$dir/openfortivpn" -c /dev/fd/3 $flags 3<<EOF
+$conf
+EOF
+    ;;
+stop)
+    [ $# -eq 2 ] && valid "$2" '^[1-9][0-9]{0,6}$' || die "usage: stop <pid>"
+    comm=$(/bin/ps -o comm= -p "$2") || die "No such process" 1
+    case "$comm" in
+        "$dir/openfortivpn") ;;
+        /usr/sbin/pppd)
+            parent=$(/bin/ps -o ppid= -p "$2" | /usr/bin/tr -d ' ')
+            [ "$(/bin/ps -o comm= -p "$parent")" = "$dir/openfortivpn" ] || die "not a FortiBar tunnel process" 3
+            ;;
+        *) die "not a FortiBar tunnel process" 3 ;;
+    esac
+    exec /bin/kill -KILL "$2"
+    ;;
+route)
+    [ $# -eq 4 ] || die "usage: route add|change|delete <network/prefix> <pppN>"
+    case "$2" in add|change|delete) ;; *) die "route: add, change or delete" ;; esac
+    valid "$3" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$' || die "route: not an IPv4 network: $3"
+    valid "$4" '^ppp[0-9]{1,3}$' || die "route: not a ppp interface: $4"
+    exec /sbin/route -n "$2" -net "$3" -interface "$4"
+    ;;
+*)
+    die "usage: version | connect | stop <pid> | route ..."
+    ;;
+esac"#
+
+/// Run as root once. Builds the helper's folder beside its place and then swaps it in: the script, an
+/// empty OpenSSL config, and openfortivpn with each Homebrew library it loads, relinked and re-signed.
+priv const INSTALL_SCRIPT: str = r#"set -e
+d=/Library/PrivilegedHelperTools/com.romanvassilchenko.FortiBar
+t=$(/usr/bin/mktemp -d /Library/PrivilegedHelperTools/.fortibar.XXXXXX)
+r=$(/usr/bin/mktemp)
+trap '/bin/rm -rf "$t" "$r"' EXIT
+/bin/echo '@HELPER@' | /usr/bin/base64 -D > "$t/fortibar-helper"
+: > "$t/openssl.cnf"
+/bin/cp '@BINARY@' "$t/openfortivpn"
+/bin/chmod 755 "$t/openfortivpn"
+/bin/mkdir "$t/lib"
+/usr/bin/otool -L "$t/openfortivpn" > /dev/null || { echo 'Could not inspect openfortivpn: install the Xcode Command Line Tools (xcode-select --install)' >&2; exit 1; }
+relocate() {
+    for dep in $(/usr/bin/otool -L "$1" | /usr/bin/awk 'NR > 1 { print $1 }'); do
+        case "$dep" in /opt/homebrew/*|/usr/local/*|/opt/local/*) ;; *) continue ;; esac
+        name=$(/usr/bin/basename "$dep")
+        /usr/bin/install_name_tool -change "$dep" "$2/$name" "$1" 2> /dev/null
+        if [ ! -e "$t/lib/$name" ]; then
+            /bin/cp "$dep" "$t/lib/$name"
+            /bin/chmod 644 "$t/lib/$name"
+            /usr/bin/install_name_tool -id "@loader_path/$name" "$t/lib/$name" 2> /dev/null
+            relocate "$t/lib/$name" @loader_path
+        fi
+    done
+}
+relocate "$t/openfortivpn" @executable_path/lib
+if /usr/bin/find "$t" -type f \( -name openfortivpn -o -name '*.dylib' \) -exec /usr/bin/otool -L {} + | /usr/bin/grep -Eq '^[[:space:]]+(/opt/homebrew|/usr/local|/opt/local|@rpath)/'; then
+    echo 'openfortivpn loads libraries FortiBar cannot copy' >&2; exit 1
+fi
+/usr/bin/find "$t" -type f \( -name openfortivpn -o -name '*.dylib' \) -exec /usr/bin/codesign -f -s - {} \; 2> /dev/null
+/usr/sbin/chown -R root:wheel "$t"
+/bin/chmod 755 "$t" "$t/lib" "$t/fortibar-helper"
+/bin/chmod 644 "$t/openssl.cnf"
+"$t/openfortivpn" --version > /dev/null
+/bin/echo '@RULE@' > "$r"
+/usr/sbin/visudo -cf "$r" > /dev/null
+/bin/rm -rf "$d"
+/bin/mv "$t" "$d"
+/usr/bin/install -m 0440 -o root -g wheel "$r" /etc/sudoers.d/fortibar
+/bin/rm -f /etc/sudoers.d/openfortimac"#
+
+// Linux
+
+pub const LINUX_DIR: str = "/usr/lib/fortibar"
+pub const LINUX_HELPER: str = "/usr/lib/fortibar/fortibar-helper"
+
+/// The same commands and checks with Linux's tools. It runs the distribution's openfortivpn, which only
+/// root can change, instead of a copy.
+pub const LINUX_SCRIPT: str = r#"#!/bin/sh
+# FortiBar helper: run as root through sudo (/etc/sudoers.d/fortibar). Installed by FortiBar.
+# Checks every argument itself: the sudo rule allows any.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+dir=/usr/lib/fortibar
+
+die() { echo "fortibar-helper: $1" >&2; exit "${2:-2}"; }
+# Printable characters only (no line breaks), then an extended regex
+valid() {
+    case "$1" in *[![:print:]]*|'') return 1 ;; esac
+    printf '%s\n' "$1" | LC_ALL=C grep -Eq "$2"
+}
+
+case "${1:-}" in
+version)
+    [ $# -eq 1 ] || die "usage: version"
+    echo "fortibar-helper 1"
+    ;;
+connect)
+    shift
+    case "$*" in
+        '') flags= ;;
+        '--no-routes --no-dns') flags='--no-routes --no-dns' ;;
+        *) die "connect takes no options but --no-routes --no-dns" ;;
+    esac
+    conf=$(head -c 16384)
+    if printf '%s\n' "$conf" | LC_ALL=C grep -Evq '^(host|port|username|password|trusted-cert) = .*$'; then
+        die "unsupported line in the configuration"
+    fi
+    printf '%s\n' "$conf" | LC_ALL=C grep -q '^host = ' || die "no host in the configuration"
+    bin=$(cat "$dir/openfortivpn.path") || die "not installed"
+    # exec: sudo relays SIGTERM straight to openfortivpn, which then restores routes and DNS
+    exec "$bin" -c /dev/fd/3 $flags 3<<EOF
+$conf
+EOF
+    ;;
+stop)
+    [ $# -eq 2 ] && valid "$2" '^[1-9][0-9]{0,9}$' || die "usage: stop <pid>"
+    bin=$(cat "$dir/openfortivpn.path" 2>/dev/null)
+    exe=$(readlink "/proc/$2/exe") || die "No such process" 1
+    case "$exe" in
+        */pppd)
+            parent=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$2/status")
+            [ -n "$bin" ] && [ "$(readlink "/proc/$parent/exe")" = "$bin" ] || die "not a FortiBar tunnel process" 3
+            ;;
+        *) [ -n "$bin" ] && [ "$exe" = "$bin" ] || die "not a FortiBar tunnel process" 3 ;;
+    esac
+    kill -KILL "$2"
+    ;;
+route)
+    [ $# -eq 4 ] || die "usage: route add|change|delete <network/prefix> <pppN>"
+    case "$2" in add) verb=add ;; change) verb=replace ;; delete) verb=delete ;; *) die "route: add, change or delete" ;; esac
+    valid "$3" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$' || die "route: not an IPv4 network: $3"
+    valid "$4" '^ppp[0-9]{1,3}$' || die "route: not a ppp interface: $4"
+    exec ip route "$verb" "$3" dev "$4"
+    ;;
+*)
+    die "usage: version | connect | stop <pid> | route ..."
+    ;;
+esac
+"#
+
+/// Run as root once. It refuses an openfortivpn that someone other than root could replace.
+priv const LINUX_INSTALL: str = r#"set -e
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+d=/usr/lib/fortibar
+b=$(readlink -f '@BINARY@')
+p=$b
+while :; do
+    if [ "$(stat -c %u "$p")" != 0 ] || [ -n "$(find "$p" -maxdepth 0 -perm /022)" ]; then
+        echo "$p can be changed by others than root: install openfortivpn from your distribution" >&2; exit 1
+    fi
+    [ "$p" = / ] && break
+    p=$(dirname "$p")
+done
+r=$(mktemp)
+trap 'rm -f "$r"' EXIT
+echo '@RULE@' > "$r"
+visudo -cf "$r" > /dev/null
+install -d -m 755 -o root -g root "$d"
+echo '@HELPER@' | base64 -d > "$d/new"
+chmod 755 "$d/new"
+mv "$d/new" "$d/fortibar-helper"
+echo "$b" > "$d/openfortivpn.path"
+chmod 644 "$d/openfortivpn.path"
+install -m 0440 -o root -g root "$r" /etc/sudoers.d/fortibar
+"#
+
+// Windows
+
+@target(os: "windows")
+pub shareable extern service Shell {
+    priv fn is_administrator() -> i32 = "IsUserAnAdmin"
+    priv fn leave_console() -> i32 = "FreeConsole"
+    priv fn join_console(pid: u32) -> i32 = "AttachConsole"
+    priv fn ignore(handler: u64, on: i32) -> i32 = "SetConsoleCtrlHandler"
+    priv fn interrupt(event: u32, group: u32) -> i32 = "GenerateConsoleCtrlEvent"
+}
+
+pub fn helper_path() -> str { if std.os.target() is .Linux { LINUX_HELPER } else { HELPER } }
+pub fn helper_dir() -> str { match std.os.target() { .Linux => LINUX_DIR, .Windows => "running as administrator", _ => HELPER_DIR } }
+
+/// The program that makes the tunnel.
+pub fn vpn_name() -> str { if std.os.target() is .Windows { "openconnect" } else { "openfortivpn" } }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Permission {
+    Unknown
+    Ready
+    /// Works, but another openfortivpn is installed than the helper's copy.
+    Changed
+    /// A rule or helper of an earlier version.
+    Outdated
+    Missing
+    /// There is no openfortivpn to set it up with.
+    NoBinary
+}
+
+pub fn Permission.is_usable(p: Permission) -> bool { p is .Ready | .Changed }
+
+/// How to reach the helper. Tests and the simulator put a program of their own here.
+@derive(std.Eq)
+pub struct Helper { pub command: Vec<str> = [] }
+
+pub fn real_helper() -> Helper { Helper { command: ["/usr/bin/sudo", "-n", helper_path()].to_vec().map({ x => x.clone() }) } }
+
+/// The program and arguments that run one helper command, such as `route add`.
+pub fn Helper.with(h: Helper, args: Vec<str>) -> (str, Vec<str>) {
+    let all = h.command.slice(1, h.command.len())
+    for a in args { all.push(a.clone()) }
+    (h.command[0].clone(), all)
+}
+
+pub fn Helper.run(h: Helper, args: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } {
+    let (program, all) = h.with(args)
+    run(program, all, seconds)
+}
+
+pub fn Helper.is_ready(h: Helper) -> bool needs { Shell, std.sys.Process } {
+    if std.os.target() is .Windows { return Shell.is_administrator() != 0 }
+    let r = h.run(["version".clone()].to_vec(), 10)
+    r.code == 0 && r.out.trim() == HELPER_VERSION
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn permission(h: Helper, binary: Option<str>) -> Permission needs { Shell, std.sys.Process, std.sys.Fs } {
+    if std.os.target() is .Windows && binary is .None { return .NoBinary }
+    if h.is_ready() {
+        let .Some(path) = binary else { return .Ready }
+        // Only a Mac has a copy, which `brew upgrade` leaves behind.
+        if !(std.os.target() is .MacOs) { return .Ready }
+        // The copy is relinked, so the files never match: compare what they say they are.
+        let ours = run("$HELPER_DIR/openfortivpn", ["--version".clone()].to_vec(), 5)
+        let theirs = run(path, ["--version".clone()].to_vec(), 5)
+        return if ours.code == 0 && theirs.code == 0 && ours.out != theirs.out { .Changed } else { .Ready }
+    }
+    if exists(RULE_PATH) || exists(helper_path()) || exists("/etc/sudoers.d/openfortimac") { return .Outdated }
+    if binary is .None { .NoBinary } else { .Missing }
+}
+
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    // Windows tells programs by their name.
+    let any = std.os.target() is .Windows
+    if (try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path)) is .Ok(st) { st.kind is .File && (any || st.mode & 0o111 != 0) } else { false }
+}
+
+/// Where openfortivpn is, or openconnect on Windows: the chosen place, or a usual one.
+pub fn find_openfortivpn(chosen: str) -> Option<str> needs { std.sys.Fs } {
+    let usual: Vec<str> = match std.os.target() {
+        .MacOs => ["/opt/homebrew/bin/openfortivpn", "/usr/local/bin/openfortivpn", "/opt/local/bin/openfortivpn"].to_vec()
+        .Windows => ["C:/Program Files/OpenConnect/openconnect.exe", "C:/Program Files/OpenConnect-GUI/openconnect.exe", "C:/Program Files (x86)/OpenConnect/openconnect.exe"].to_vec()
+        _ => ["/usr/bin/openfortivpn", "/usr/sbin/openfortivpn", "/usr/local/bin/openfortivpn"].to_vec()
+    }
+    if is_executable(chosen) { return .Some(chosen.clone()) }
+    for p in usual { if is_executable(p) { return .Some(p.clone()) } }
+    .None
+}
+
+/// Both end up inside single quotes in a root shell, so they stick to safe characters.
+priv fn is_plain(s: str, extra: str) -> bool {
+    !s.is_empty() && std.bytes.of_str(s).all({ b => std.text.is_ascii_alnum(b) || std.bytes.of_str(extra).contains(b) })
+}
+
+pub fn install_script(user: str, binary: str) -> str fails { Refused } {
+    if !is_plain(user, "._-") { fail Refused { why: "Unsupported characters in username \"$user\"" } }
+    if !binary.starts_with("/") || !is_plain(binary, "._/+@-") { fail Refused { why: "Unsupported characters in openfortivpn path \"$binary\"" } }
+    let linux = std.os.target() is .Linux
+    let (script, helper) = if linux { (LINUX_INSTALL, LINUX_SCRIPT) } else { (INSTALL_SCRIPT, HELPER_SCRIPT) }
+    script.replace("@HELPER@", std.enc.base64_str(std.bytes.of_str(helper), .Standard)).replace("@BINARY@", binary).replace("@RULE@", "$user ALL = (root) NOPASSWD: ${helper_path()}")
+}
+
+/// Why something the user asked for didn't happen. Empty when they cancelled it.
+pub struct Refused { pub why: str }
+
+priv fn apple_string(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// Runs a shell script as root through the system's own question for a password. Everything in `script`
+/// must be checked and quoted already.
+pub fn as_administrator(script: str, prompt: str) needs { std.sys.Process } fails { Refused } {
+    if std.os.target() is .Linux {
+        let r = run("pkexec", ["/bin/sh".clone(), "-c".clone(), script.clone()].to_vec(), 600)
+        if r.code == 0 { return }
+        // 126: the question was dismissed.
+        fail Refused { why: if r.code == 126 { "" } else if r.code == -1 { "pkexec not found: install polkit" } else { r.out.trim() } }
+    }
+    let source = "do shell script ${apple_string(script)} with prompt ${apple_string(prompt)} with administrator privileges"
+    let r = run("/usr/bin/osascript", ["-e".clone(), source].to_vec(), 600)
+    if r.code == 0 { return }
+    // "User canceled."
+    if r.out.contains("(-128)") { fail Refused { why: "" } }
+    fail Refused { why: osascript_error(r.out) }
+}
+
+/// "<message>" in "0:123: execution error: <message> (1)".
+pub fn osascript_error(out: str) -> str {
+    let m = after(out.trim(), "execution error: ") ?? out.trim()
+    if m.ends_with(")") && (try m.rfind(" (")) is .Ok(at) { m = m[..at].clone() }
+    if m.is_empty() { "Could not change the permission" } else { m }
+}
+
+/// Sets the permission up. On Windows it starts the app again as administrator, and the caller then ends.
+pub fn install_helper(binary: str) needs { std.sys.Process, std.sys.Env } fails { Refused } {
+    if std.os.target() is .Windows {
+        let me = (std.sys.Process.self_path() ?? "").replace("'", "''")
+        let r = run("powershell", ["-NoProfile".clone(), "-Command".clone(), "Start-Process -Verb RunAs -FilePath '$me'"].to_vec(), 300)
+        if r.code != 0 { fail Refused { why: "" } }
+        return
+    }
+    let user = std.sys.Env.var("USER") ?? ""
+    as_administrator(install_script(user, binary)?, "FortiBar wants to install its helper, so the VPN tunnel can start without asking for your password.")?
+}
+
+pub fn remove_helper() needs { std.sys.Process } fails { Refused } {
+    if std.os.target() is .Linux { as_administrator("rm -rf $LINUX_DIR $RULE_PATH", "")?; return }
+    as_administrator("/bin/rm -f $RULE_PATH /etc/sudoers.d/openfortimac && /bin/rm -rf $HELPER_DIR", "FortiBar wants to remove its helper and sudo rule.")?
+}
+
+/// Every process below `pid`, the deepest first, so children go before parents that would reap them.
+priv fn descendants(pid: u64) -> Vec<u64> needs { std.sys.Process } {
+    let found: Vec<u64> = []
+    let queue = [pid].to_vec()
+    let next: u64 = 0
+    while next < queue.len() && found.len() < 64 {
+        for child in parse_pids(run(if std.os.target() is .MacOs { "/usr/bin/pgrep" } else { "pgrep" }, ["-P".clone(), "${queue[next]}"].to_vec(), 5).out) {
+            if !queue.contains(child) { queue.push(child); found.push(child) }
+        }
+        next += 1
+    }
+    let out: Vec<u64> = []
+    for i in 0..found.len() { out.push(found[found.len() - 1 - i]) }
+    out
+}
+
+/// Asks a tunnel's process to end. sudo passes SIGTERM on to openfortivpn. On Windows openconnect gets
+/// the Ctrl-C of the hidden console it runs in, and then takes its routes back.
+pub fn stop_process(pid: u64) needs { Shell, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let _ = Shell.leave_console()
+        if Shell.join_console(pid.to_u32()) == 0 { return }
+        let _ = Shell.ignore(0, 1)
+        let _ = Shell.interrupt(0, 0)
+        let _ = Shell.leave_console()
+        return
+    }
+    let _ = try std.sys.Process.kill(pid, 15)
+}
+
+/// Kills what runs under sudo's `pid` with the helper, which refuses any process that isn't ours.
+/// Answers what to log, and whether sudo itself refused.
+pub fn force_stop(h: Helper, pid: u64) -> (Vec<str>, bool) needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let r = run("taskkill", ["/F".clone(), "/T".clone(), "/PID".clone(), "$pid"].to_vec(), 10)
+        return ([if r.code == 0 { "Force stop: ended openconnect. Its routes go with its interface" } else { "ERROR: force stop failed: ${r.out.trim()}" }].to_vec(), false)
+    }
+    let all = descendants(pid)
+    if all.is_empty() { return (["Force stop: no processes found under sudo (pid $pid)"].to_vec(), false) }
+    let killed: Vec<str> = []
+    let lines: Vec<str> = []
+    for p in all {
+        let r = h.run(["stop".clone(), "$p"].to_vec(), 10)
+        if r.code == 0 { killed.push("$p") } else if needs_password(r.out) {
+            return (["ERROR: could not force-stop openfortivpn: the permission is not set up. Until it is, the process may keep running as root"].to_vec().map({ x => x.clone() }), true)
+        } else if r.code != REFUSED && !r.out.contains("No such process") { lines.push("ERROR: force stop failed for pid $p: ${r.out.trim()}") }
+    }
+    if !killed.is_empty() { lines.push("Force stop: sent SIGKILL to pid ${std.text.join(killed, ", ")}. Routes and DNS set by openfortivpn may not have been restored") }
+    (lines, false)
+}

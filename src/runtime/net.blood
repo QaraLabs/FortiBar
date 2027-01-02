@@ -1,0 +1,371 @@
+/// Network interfaces and ping. A Mac's kernel is asked itself and read from a plain buffer. Linux and
+/// Windows have files and tools that say the same as text.
+namespace fortibar
+
+@target(os: "macos")
+pub shareable extern service Kernel {
+    priv fn sysctl(@ptr name: [i32], count: u32, @ptr mut old: [u8], mut len: u64, new: u64, new_len: u64) -> i32 = "sysctl"
+    priv fn index_of(name: std.ffi.CStr) -> u32 = "if_nametoindex"
+    priv fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    priv fn set_option(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 = "setsockopt"
+    priv fn send_to(fd: i32, @ptr bytes: [u8], len: u64, flags: i32, @ptr to: [u8], to_len: u32) -> i64 = "sendto"
+    priv fn receive(fd: i32, @ptr mut into: [u8], len: u64, flags: i32) -> i64 = "recv"
+    priv fn say(fd: i32, @ptr bytes: [u8], len: u64, flags: i32) -> i64 = "send"
+    priv fn close(fd: i32) -> i32 = "close"
+    /// Posts to `fd` whenever the system says `name`, such as that the network changed.
+    priv fn tell(name: std.ffi.CStr, mut fd: i32, flags: i32, mut token: i32) -> u32 = "notify_register_file_descriptor"
+}
+
+@target(os: "linux")
+pub shareable extern service Netlink {
+    priv fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    priv fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind"
+}
+
+/// An address of an interface. `far` is the other end of a point-to-point link.
+pub struct Address { pub index: u32, pub ip: str, pub far: str }
+pub struct Interfaces { pub counters: Vec<(u32, u32, u32)>, pub addresses: Vec<Address>, pub v6: Vec<u32>, pub names: Vec<(u32, str)> = [] }
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+priv fn u32_at(b: [u8], at: u64) -> u32 { (u16_at(b, at) | u16_at(b, at + 2) << 16).to_u32() }
+priv fn ip_at(b: [u8], at: u64) -> str { "${b[at]}.${b[at + 1]}.${b[at + 2]}.${b[at + 3]}" }
+
+/// Reads the answer to NET_RT_IFLIST2: `if_msghdr2` with the counters (RTM_IFINFO2) and `ifa_msghdr`
+/// with the addresses (RTM_NEWADDR), each after its length.
+pub fn parse_interfaces(b: [u8]) -> Interfaces {
+    let out = Interfaces { counters: [], addresses: [], v6: [], names: [] }
+    let at: u64 = 0
+    while at + 20 <= b.len() {
+        let len = u16_at(b, at)
+        if len < 4 || at + len > b.len() { break }
+        let m = b[at..at + len]
+        at += len
+        // ifi_ibytes and ifi_obytes. Their low halves do, because the differences are summed.
+        if m[3] == 0x12 && len >= 112 {
+            let idx = u16_at(m, 12).to_u32()
+            out.counters.push((idx, u32_at(m, 96), u32_at(m, 104)))
+            // sockaddr_dl sits at offset 160 (AF_LINK == 18): sdl_nlen at +5, name bytes at +8.
+            if len >= 168 && m[161] == 18 {
+                let nlen = m[165].to_u64()
+                if nlen > 0 && 168 + nlen <= len { out.names.push((idx, std.text.from_utf8_lossy(m[168..168 + nlen]))) }
+            }
+        }
+        if m[3] != 0x0c || len < 20 { continue }
+        let which = u32_at(m, 4)
+        let index = u16_at(m, 12).to_u32()
+        let ip = ""
+        let far = ""
+        let p: u64 = 20
+        for bit in 0..8u32 {
+            if which & (1 << bit) == 0 || p >= len { continue }
+            let size = m[p].to_u64()
+            if size >= 8 && p + size <= len {
+                // sockaddr_in: length, family, port, address.
+                if m[p + 1] == 2 {
+                    if bit == 5 { ip = ip_at(m, p + 4) }
+                    if bit == 7 { far = ip_at(m, p + 4) }
+                }
+                // sockaddr_in6 that isn't link-local.
+                if m[p + 1] == 30 && bit == 5 && size >= 24 && m[p + 8] != 0xfe { out.v6.push(index) }
+            }
+            p += if size == 0 { 4 } else { (size + 3) / 4 * 4 }
+        }
+        if !ip.is_empty() { out.addresses.push(Address { index, ip, far }) }
+    }
+    out
+}
+
+pub fn interfaces() -> Interfaces needs { Kernel } {
+    // CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0
+    let name = [4i32, 17, 0, 0, 6, 0]
+    let b: Vec<u8> = Vec.filled(65536, 0)
+    let len = b.len()
+    if Kernel.sysctl(name, 6, mut b.items.slice_mut(0, 65536), mut len, 0, 0) != 0 { return parse_interfaces([]) }
+    parse_interfaces(b.view_of()[..len])
+}
+
+pub fn index_of(name: str) -> u32 needs { Kernel } {
+    provide { std.mem.Arena } { Kernel.index_of(std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => c"" }) }
+}
+
+/// What is between the spaces.
+pub fn fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+/// The numbers in the line of /proc/net/dev that starts with `name:`. Received bytes come first, sent
+/// ones ninth.
+pub fn linux_counters(text: str, name: str) -> Option<(u32, u32)> {
+    for l in text.lines() {
+        let t = l.trim()
+        if !t.starts_with("$name:") { continue }
+        let rest = t[name.len() + 1..].clone()
+        let n = fields(rest)
+        if n.len() < 9 { return .None }
+        return .Some(((std.num.parse_u64(n[0]) ?? 0).to_u32(), (std.num.parse_u64(n[8]) ?? 0).to_u32()))
+    }
+    .None
+}
+
+/// "5: ppp0    inet 10.0.0.5 peer 169.254.2.1/32 scope global ppp0", as `ip -o -4 address` has it: the
+/// interface, its address, and the far end or an empty text.
+pub fn linux_addresses(text: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for l in text.lines() {
+        let w = fields(l)
+        let .Some(i) = w.find_index({ x => x == "inet" }) else { continue }
+        if i + 1 >= w.len() || w.len() < 4 { continue }
+        let far = if i + 3 < w.len() && w[i + 2] == "peer" { w[i + 3].split("/")[0].clone() } else { "" }
+        out.push((w[1].clone(), w[i + 1].split("/")[0].clone(), far))
+    }
+    out
+}
+
+/// The default routes in /proc/net/route, without the tunnels' own: interface and gateway.
+pub fn linux_signature(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let w = fields(l.replace("\t", " "))
+        if w.len() > 2 && w[1] == "00000000" && !w[0].starts_with("ppp") { out.push("${w[0]}=${w[2]}") }
+    }
+    std.text.join(out, " ")
+}
+
+/// The default routes that `route print -4 0.0.0.0` lists: gateway and own address. A tunnel's has no
+/// gateway ("On-link", in the system's language), so it doesn't count.
+pub fn windows_signature(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let w = fields(l)
+        if w.len() == 5 && w[0] == "0.0.0.0" && w[1] == "0.0.0.0" && is_cidr("${w[2]}/32") { out.push("${w[2]}=${w[3]}") }
+    }
+    std.text.join(out, " ")
+}
+
+/// The line for `name` of `netsh interface ipv4 show subinterfaces`: MTU, state, bytes in, bytes out, name.
+pub fn windows_counters(text: str, name: str) -> Option<(u32, u32)> {
+    for l in text.lines() {
+        if !l.trim_end().ends_with(" $name") { continue }
+        let w = fields(l)
+        if w.len() < 5 { continue }
+        return .Some(((std.num.parse_u64(w[2]) ?? 0).to_u32(), (std.num.parse_u64(w[3]) ?? 0).to_u32()))
+    }
+    .None
+}
+
+priv fn ip_tool() -> str needs { std.sys.Process } { run("ip", fields("-o -4 address"), 5).out }
+
+pub fn counters_of(name: str) -> Option<(u32, u32)> needs { Kernel, std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            let index = index_of(name)
+            if index == 0 { return .None }
+            // Query only this single interface into a stack buffer (no 64 KiB alloc or address parsing).
+            let mib = [4i32, 17, 0, 0, 6, index.to_i32()]
+            let buf: [u8; 4096] = [0; 4096]
+            let len: u64 = 4096
+            if Kernel.sysctl(mib, 6, mut buf, mut len, 0, 0) == 0 {
+                let at: u64 = 0
+                while at + 20 <= len {
+                    let mlen = u16_at(buf, at)
+                    if mlen < 4 || at + mlen > len { break }
+                    if buf[at + 3] == 0x12 && mlen >= 112 && u16_at(buf, at + 12).to_u32() == index {
+                        return .Some((u32_at(buf, at + 96), u32_at(buf, at + 104)))
+                    }
+                    at += mlen
+                }
+                return .None
+            }
+            for c in interfaces().counters { if c.0 == index { return .Some((c.1, c.2)) } }
+            .None
+        }
+        .Windows => windows_counters(run("netsh", fields("interface ipv4 show subinterfaces"), 10).out, name)
+        _ => linux_counters(std.sys.Fs.read_text("/proc/net/dev") ?? "", name)
+    }
+}
+
+/// The ppp interface with this address, for when pppd didn't name it.
+pub fn ppp_with(ip: str) -> Option<str> needs { Kernel, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            let all = interfaces().addresses
+            for n in 0..32u64 {
+                let index = index_of("ppp$n")
+                if index != 0 && all.any({ a => a.index == index && a.ip == ip }) { return .Some("ppp$n") }
+            }
+        }
+        .Linux => for a in linux_addresses(ip_tool()) { if a.0.starts_with("ppp") && a.1 == ip { return .Some(a.0.clone()) } }
+        _ => {}
+    }
+    .None
+}
+
+/// The far end of a ppp link.
+pub fn far_end(name: str) -> Option<str> needs { Kernel, std.sys.Process } {
+    if !name.starts_with("ppp") { return .None }
+    match std.os.target() {
+        .MacOs => {
+            let index = index_of(name)
+            for a in interfaces().addresses { if index != 0 && a.index == index && !a.far.is_empty() { return .Some(a.far.clone()) } }
+        }
+        .Linux => for a in linux_addresses(ip_tool()) { if a.0 == name && !a.2.is_empty() { return .Some(a.2.clone()) } }
+        _ => {}
+    }
+    .None
+}
+
+/// Which network the computer is on, empty when offline. The tunnels' own interfaces don't count, since
+/// they come and go with us.
+pub fn network_signature() -> str needs { Kernel, std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => mac_signature()
+        .Windows => windows_signature(run("route", fields("print -4 0.0.0.0"), 10).out)
+        _ => linux_signature(std.sys.Fs.read_text("/proc/net/route") ?? "")
+    }
+}
+
+/// The addresses of Wi-Fi and Ethernet.
+priv fn mac_signature() -> str needs { Kernel } {
+    let all = interfaces()
+    let out: Vec<str> = []
+    if !all.names.is_empty() {
+        for n in 0..24u64 {
+            let want = "en$n"
+            let index: u32 = 0
+            for pair in all.names { if pair.1 == want { index = pair.0; break } }
+            if index == 0 { continue }
+            for a in all.addresses { if a.index == index && !a.ip.starts_with("169.254.") { out.push("$want=${a.ip}") } }
+            if all.v6.contains(index) { out.push("$want=v6") }
+        }
+        return std.text.join(out, " ")
+    }
+    for n in 0..24u64 {
+        let index = index_of("en$n")
+        if index == 0 { continue }
+        for a in all.addresses { if a.index == index && !a.ip.starts_with("169.254.") { out.push("en$n=${a.ip}") } }
+        if all.v6.contains(index) { out.push("en$n=v6") }
+    }
+    std.text.join(out, " ")
+}
+
+/// A descriptor that turns readable when the network changes, or -1 where there is none to have.
+pub fn network_news() -> i32 needs { Kernel, Netlink } {
+    match std.os.target() {
+        .MacOs => {
+            let fd: i32 = -1
+            let token: i32 = 0
+            if Kernel.tell(c"com.apple.system.config.network_change", mut fd, 0, mut token) == 0 { fd } else { -1 }
+        }
+        .Linux => {
+            // AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE: news of links, IPv4 addresses and routes.
+            let fd = Netlink.socket(16, 3 | 0o2000000, 0)
+            let address: [u8; 12] = [16, 0, 0, 0, 0, 0, 0, 0, 0x51, 0, 0, 0]
+            if fd >= 0 && Netlink.bind(fd, address, 12) == 0 { fd } else { -1 }
+        }
+        _ => -1
+    }
+}
+
+@derive(Copy)
+priv enum Echo { Reply { ms: f64 }, Silence, NoSocket }
+
+@overflow(wrap)
+priv fn checksum(b: [u8]) -> u16 {
+    let sum: u32 = 0
+    for i in 0..b.len() / 2 { sum += b[i * 2].to_u32() << 8 | b[i * 2 + 1].to_u32() }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    (sum ^ 0xffff).to_u16()
+}
+
+/// One ICMP echo over a datagram socket, which macOS allows without root.
+priv fn echo(ip: [u8; 4], iface: Option<str>, wait_ms: u64) -> Echo needs { Kernel, std.sys.Random, std.sys.Clock } {
+    let fd = Kernel.socket(2, 2, 1)
+    if fd < 0 { return .NoSocket }
+    defer { let _ = Kernel.close(fd) }
+    if iface is .Some(n) {
+        let index = index_of(n)
+        if index == 0 { return .Silence }
+        let v = [index.to_u8(), (index >> 8).to_u8(), 0, 0]
+        // IPPROTO_IP, IP_BOUND_IF
+        if Kernel.set_option(fd, 0, 25, v, 4) != 0 { return .NoSocket }
+    }
+    // Eight bytes of header, then eight random ones to know our reply by.
+    let token = std.sys.Random.bytes(10) ?? return .NoSocket
+    let packet: Vec<u8> = [8u8, 0, 0, 0, token[8], token[9], token[8], token[9]].to_vec()
+    for i in 0..8u64 { packet.push(token[i]) }
+    let sum = checksum(packet.view_of())
+    packet[2] = (sum >> 8).to_u8()
+    packet[3] = (sum & 255).to_u8()
+    let to: [u8; 16] = [16, 2, 0, 0, ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0]
+    let start = std.sys.Clock.now()
+    if Kernel.send_to(fd, packet.view_of(), 16, 0, to, 16) != 16 { return .Silence }
+    let into: Vec<u8> = Vec.filled(256, 0)
+    while true {
+        let spent = (std.sys.Clock.now() - start) / 1_000_000
+        if spent >= wait_ms { return .Silence }
+        // struct timeval: seconds in 8 bytes, microseconds in 4, and padding.
+        let left = wait_ms - spent
+        let us = left % 1000 * 1000
+        let tv: [u8; 16] = [(left / 1000).to_u8(), 0, 0, 0, 0, 0, 0, 0, us.to_u8(), (us >> 8).to_u8(), (us >> 16).to_u8(), 0, 0, 0, 0, 0]
+        let _ = Kernel.set_option(fd, 0xffff, 0x1006, tv, 16)
+        let n = Kernel.receive(fd, mut into.items.slice_mut(0, 256), 256, 0)
+        if n < 0 { continue }
+        // The reply comes with its IPv4 header.
+        let skip: u64 = if n >= 20 && into[0] >> 4 == 4 { (into[0] & 15).to_u64() * 4 } else { 0 }
+        if skip + 16 > n.to_u64() || into[skip] != 0 || into[skip + 1] != 0 { continue }
+        if into.view_of()[skip + 8..skip + 16] == packet.view_of()[8..16] { return .Reply { ms: (std.sys.Clock.now() - start).to_f64() / 1e6 } }
+    }
+    .Silence
+}
+
+priv fn ipv4(s: str) -> Option<[u8; 4]> {
+    if !is_cidr("$s/32") { return .None }
+    let p = s.split(".").map({ x => (std.num.parse_u64(x) ?? 0).to_u8() })
+    .Some([p[0], p[1], p[2], p[3]])
+}
+
+/// One ping through `iface`. Answers the round trip in milliseconds, or `None` without a reply.
+pub fn ping(host: str, iface: Option<str>) -> Option<f64> needs { Kernel, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    if !is_host(host) { return .None }
+    let args: Vec<str> = []
+    match std.os.target() {
+        .MacOs => {
+            if ipv4(host) is .Some(ip) { match echo(ip, iface, 2000) { .Reply { ms } => return .Some(ms), .Silence => return .None, .NoSocket => {} } }
+            args = fields("-n -c 1 -W 2000")
+            if iface is .Some(n) { args.push("-b"); args.push(n.clone()) }
+        }
+        .Windows => args = fields("-n 1 -w 2000")
+        _ => {
+            args = fields("-n -c 1 -W 2")
+            if iface is .Some(n) { args.push("-I"); args.push(n.clone()) }
+        }
+    }
+    args.push(host.clone())
+    // The limit also covers a name lookup that never returns.
+    let r = run(if std.os.target() is .MacOs { "/sbin/ping" } else { "ping" }, args, 6)
+    if r.code == 0 { ping_latency(r.out) } else { .None }
+}
+
+pub struct Ran { pub code: i64, pub out: str }
+
+/// Runs a program to its end, with `input` on its stdin. Its errors are part of `out`, and -2 means it
+/// ran out of time.
+pub fn run(program: str, args: Vec<str>, seconds: u64, input: str = "") -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stderr = .MergeStdout
+    cmd.timeout_ns = seconds * 1_000_000_000
+    try {
+        let o = if input.is_empty() { std.sys.Process.run_status(cmd)? } else {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+            let _ = try child.write_all(std.bytes.of_str(input))
+            child.close_stdin()
+            child.close()?
+        }
+        Ran { code: if o.status is .Code { code } { code.to_i64() } else { -1 }, out: o.stdout.clone() }
+    } catch {
+        std.sys.IoError { kind, .. } => Ran { code: if kind is .TimedOut { -2 } else { -1 }, out: kind.message() }
+    }
+}

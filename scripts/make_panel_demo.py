@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from make_app_icon import tray
 
 W = 320
 M = 18  # side margin; keep the canvas at least as wide as tall (Quick Look renders a square)
@@ -204,20 +205,9 @@ def status_glyph(name, cx, cy, color):
     return g + shapes[name] + "</g>"
 
 
-def status_mark(cx, cy, node, color, scale=1.0):
-    """The menu bar mark: a template F of rounded bars whose node carries the
-    state, the same geometry as StatusIcon.swift (18x18 box, y down)."""
-    mark = ("M2 9L2 3.5A1.5 1.5 0 0 1 3.5 2L13.5 2A1.5 1.5 0 0 1 15 3.5A1.5 1.5 0 0 1 13.5 5L5.5 5"
-            "A0.5 0.5 0 0 0 5 5.5L5 7.5A0.5 0.5 0 0 0 5.5 8L7.5 8A1.5 1.5 0 0 1 9 9.5A1.5 1.5 0 0 1 7.5 11L5.5 11"
-            "A0.5 0.5 0 0 0 5 11.5L5 14.5A1.5 1.5 0 0 1 3.5 16A1.5 1.5 0 0 1 2 14.5Z")
-    ring = f'<circle cx="13.5" cy="9.5" r="2.25" fill="none" stroke="{color}" stroke-width="1.5"/>'
-    nodes = {
-        "open": ring,
-        "half": ring + f'<path d="M13.5 6.5A3 3 0 0 0 13.5 12.5Z" fill="{color}"/>',
-        "filled": f'<circle cx="13.5" cy="9.5" r="3" fill="{color}"/>',
-    }
-    return (f'<g transform="translate({cx} {cy}) scale({scale}) translate(-9 -9)" fill="{color}">'
-            f'<path d="{mark}"/>{nodes[node]}</g>')
+def status_mark(cx, cy, node, color):
+    return (f'<g transform="translate({cx} {cy}) scale(.25) translate(-52 -50)">'
+            f'{tray(node, color)}</g>')
 
 
 def menubar(state, highlighted):
@@ -306,7 +296,7 @@ def build_frames():
         p = lerp(click, away, ease(min(1, k / 8)))
         frames.append((frame_svg(bar="connecting", open_=True, popover={"mode": "connecting", "angle": k * 45}, cur=p), 0.09))
 
-    # 5. Connected: green lock in the menu bar, timer ticks
+    # 5. Connected: filled node in the menu bar, timer ticks
     for sec in range(1, 5):
         frames.append((frame_svg(bar="connected", open_=True,
                                  popover={"mode": "connected", "elapsed": f"00:00:{sec:02d}"}, cur=away),

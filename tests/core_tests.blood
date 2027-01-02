@@ -1,0 +1,240 @@
+/// The same expectations as the Swift app's unit tests.
+namespace fortibar
+
+const OPENCONNECT_PIN: str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+const DIGEST: str = "2d5a1b9e0f3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
+
+pub fn sample_server(id: str) -> Server {
+    Server { id: id.clone(), name: "Office", host: "vpn.example.com", username: "me", password: .None, trusted_cert: .None, icon: .None, health_check_host: .None }
+}
+
+test "certificate digest" {
+    assert certificate_digest("ERROR:      --trusted-cert $DIGEST") == .Some(DIGEST.clone())
+    assert certificate_digest("--trusted-cert ${std.text.ascii_upper_str(DIGEST)}") == .Some(DIGEST.clone())
+    assert certificate_digest("ERROR:  Gateway certificate validation failed, rerun with:") is .None
+    assert certificate_digest("--trusted-cert abc123") is .None
+}
+
+test "failure reasons" {
+    let s = sample_server("a")
+    assert (failure_reason("ERROR: certificate error", s) ?? "").contains("could not be verified")
+    s.trusted_cert = .Some(DIGEST)
+    assert (failure_reason("ERROR: certificate error", s) ?? "").contains("no longer matches")
+    assert is_fatal(failure_reason("ERROR: Authentication failed", s) ?? "")
+    // openfortivpn's own words, which mention a certificate but mean the password.
+    assert is_fatal(failure_reason("ERROR:  Could not authenticate to gateway. Please check the password, client certificate, etc.", s) ?? "")
+    assert failure_reason("INFO:   Connected to gateway.", s) is .None
+    assert failure_reason("sudo: permission denied", s) is .None
+}
+
+test "tunnel address, interface and DNS servers" {
+    let line = "INFO:   Got addresses: [10.211.108.9], ns [10.10.5.2, 0.0.0.0], ns_suffix [corp.example.com]"
+    assert assigned_address(line) == .Some("10.211.108.9".clone())
+    assert assigned_nameservers(line) == ["10.10.5.2".clone()].to_vec()
+    assert assigned_nameservers("Got addresses: [10.0.0.5], ns [1.1.1.1, 8.8.8.8]").len() == 2
+    assert assigned_nameservers("Got addresses: [10.0.0.5]").is_empty()
+    assert interface_name("Using interface ppp3") == .Some("ppp3".clone())
+    assert interface_name("Using interface en0") is .None
+}
+
+test "pgrep and ping output" {
+    assert parse_pids("123\n456\n") == [123u64, 456].to_vec()
+    assert parse_pids(" 77 \n-1\n0\nabc\n12 34\n٣\n99999999999\n") == [77u64].to_vec()
+    assert ping_latency("64 bytes from 10.0.0.1: icmp_seq=0 ttl=64 time=12.345 ms") == .Some(12.345)
+    assert ping_latency("Request timeout for icmp_seq 0") is .None
+}
+
+test "networks" {
+    for ok in ["10.20.30.0/24", "0.0.0.0/0"] { assert is_cidr(ok) }
+    for bad in ["10.20.30.0/33", "300.1.1.1/8", "10.0.0.0/8; rm -rf /", "010.0.0.0/8", "10.0.0.0/08", "\u{661}0.0.0.0/8", "10.0.0.0", "10.0.0/8", ""] { assert !is_cidr(bad) }
+}
+
+test "only host names and addresses reach ping" {
+    for ok in ["10.0.0.1", "intranet.example.com"] { assert is_host(ok) }
+    for bad in ["-c 1000000", "host name", "host;rm", "", "-f"] { assert !is_host(bad) }
+}
+
+test "profiles that could add options are refused" {
+    let s = sample_server("a")
+    assert s.problem(.None) is .None
+    let bad = s.clone()
+    bad.username = "me\npppd-plugin = /tmp/x.so"
+    assert bad.problem(.None) is .Some(_)
+    bad = s.clone()
+    bad.host = "vpn\rexample"
+    assert bad.problem(.None) is .Some(_)
+    bad.host = "-evil"
+    assert bad.problem(.None) is .Some(_)
+    bad = s.clone()
+    bad.trusted_cert = .Some("not-hex")
+    assert bad.problem(.None) is .Some(_)
+    let windows = std.os.target() is .Windows
+    bad.trusted_cert = .Some(if windows { DIGEST } else { OPENCONNECT_PIN })
+    assert bad.problem(.None) is .Some(_)
+    bad.trusted_cert = .Some(if windows { OPENCONNECT_PIN } else { DIGEST })
+    assert bad.problem(.None) is .None
+    bad.health_check_host = .Some("-f")
+    assert bad.problem(.None) is .Some(_)
+}
+
+test "editing keeps an icon that is no longer offered" {
+    let s = sample_server("a")
+    s.icon = .Some("globe")
+    assert s.problem(.None) is .Some(_)
+    assert s.problem(.Some(s.clone())) is .None
+}
+
+test "config written by the Swift app" {
+    let c = Config.parse("""
+{"servers":[{"name":"Office","host":"vpn.example.com","username":"me"}],
+ "openfortivpn_path":"/usr/local/bin/openfortivpn","allow_multiple_connections":true,"menu_bar_icon":"classic"}
+""")?
+    assert c.allow_multiple_connections && c.health_check && c.openfortivpn_path == "/usr/local/bin/openfortivpn"
+    assert c.servers[0].port == 443
+    // What CryptoKit makes of the same profile in VPNServer.derivedID.
+    assert c.servers[0].id == "E4948110-909D-BE83-4A22-0EBD06B27C77"
+    assert !c.show().contains("menu_bar_icon")
+    assert Config.parse(c.show())? == c
+}
+
+test "profiles get different ids" {
+    let c = Config.parse("""
+{"servers":[{"id":"a","name":"One","host":"h1","username":"u"},{"id":"a","name":"Two","host":"h2","username":"u"},
+            {"name":"Same","host":"h","username":"u"},{"name":"Same","host":"h","username":"u"}]}
+""")?
+    assert c.servers[0].id == "a" && c.servers[1].id == "a-2" && c.servers[2].id != c.servers[3].id
+}
+
+test "a tunnel dies after three missed probes, and only once it has answered" {
+    let t = Tracker {}
+    for _ in 0..3 { assert t.record(.None, false) == .Waiting }
+    assert t.record(.None, false) == .NotMeasurable
+    t = Tracker {}
+    assert t.record(.Some(12.0), false) == Verdict.Good { ms: 12.0 }
+    assert t.record(.None, false) == .Failing
+    assert t.record(.None, true) == .TrafficOnly
+    assert t.record(.None, false) == .Failing
+    assert t.record(.None, false) == .Failing
+    assert t.record(.None, false) == .Unresponsive
+}
+
+test "traffic sums differences and survives the counter wrapping" {
+    let t = Traffic {}
+    t.sample(std.u32.MAX - 99, 900, 0)
+    assert t.rx == 0
+    t.sample(100, 1100, 2_000_000_000)
+    assert t.rx == 200 && t.tx == 200 && t.rx_rate == 100
+    t.sample(100, 1100, 4_000_000_000)
+    assert t.rx == 200 && t.rx_rate == 0
+}
+
+priv fn session(id: str, start: str, end: str, by: End) -> Session {
+    Session { server_id: id.clone(), server_name: "Server $id", start: start.clone(), end: end.clone(), rx: 100, tx: 10, by }
+}
+
+test "statistics split a session at midnight and clip to the window" {
+    let now = from_iso("2026-11-27T12:00:00Z")
+    let all = [
+        session("a", "2026-11-26T22:00:00Z", "2026-11-27T02:00:00Z", .User),
+        session("a", "2026-11-27T09:00:00Z", "2026-11-27T10:00:00Z", .Dropped),
+        session("b", "2026-11-20T22:00:00Z", "2026-11-21T03:00:00Z", .User),
+        session("c", "2026-11-01T08:00:00Z", "2026-11-01T09:00:00Z", .User),
+    ].to_vec()
+    let s = summaries(all, 7, now, 0)
+    assert s.len() == 2
+    assert s[0].id == "a" && s[0].seconds == 5 * 3600 && s[0].daily[6] == 3 * 3600 && s[0].daily[5] == 2 * 3600
+    assert s[0].sessions == 2 && s[0].interruptions == 1 && s[0].rx == 200 && s[0].tx == 20
+    assert s[1].id == "b" && s[1].seconds == 3 * 3600
+    // East of UTC midnight comes earlier, so all of it was today.
+    assert summaries(all, 7, now, 5 * 3600)[0].daily[6] == 5 * 3600
+}
+
+test "stats.json is the Swift app's, without noise or old sessions" {
+    let now = from_iso("2026-11-27T12:00:00Z")
+    let all = parse_sessions("""
+[{"endedBy":"user","end":"2026-11-27T10:00:00Z","rxBytes":7,"serverID":"a","serverName":"A","start":"2026-11-27T09:00:00Z","txBytes":3},
+ {"endedBy":"dropped","end":"2026-01-01T10:00:00Z","rxBytes":7,"serverID":"a","serverName":"A","start":"2026-01-01T09:00:00Z","txBytes":3}]
+""")
+    assert all.len() == 2
+    let kept = with_session(all, session("a", "2026-11-27T11:00:00Z", "2026-11-27T11:00:00Z", .User), now)
+    assert kept.len() == 1 && kept[0].rx == 7
+    assert std.json.encode(kept).contains("\"endedBy\":\"user\"")
+}
+
+test "times as text" {
+    assert clock_text(3723) == "01:02:03"
+    assert duration_text(95 * 60) == "1 h 35 min"
+    assert size_text(1536 * 1024) == "1.5 MB"
+}
+
+test "Linux's files and tools" {
+    let dev = "Inter-|   Receive   |  Transmit\n face |bytes    packets errs\n    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n  ppp0: 4294967396 20 0 0 0 0 0 0 512 9 0 0 0 0 0 0\n"
+    // The low 32 bits, as a Mac's kernel gives them.
+    assert linux_counters(dev, "ppp0") == .Some((100u32, 512u32))
+    assert linux_counters(dev, "ppp1") is .None && linux_counters(dev, "pp") is .None
+    let a = linux_addresses("1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n5: ppp0    inet 10.0.0.5 peer 169.254.2.1/32 scope global ppp0\n")
+    assert a == [("lo".clone(), "127.0.0.1".clone(), "".clone()), ("ppp0".clone(), "10.0.0.5".clone(), "169.254.2.1".clone())].to_vec()
+    let routes = "Iface\tDestination\tGateway \tFlags\nppp0\t00000000\t00000000\t0001\nwlan0\t00000000\t0101A8C0\t0003\nwlan0\t0001A8C0\t00000000\t0001\n"
+    assert linux_signature(routes) == "wlan0=0101A8C0"
+    assert linux_signature("Iface\tDestination\n") == ""
+}
+
+test "Windows' tools, in any language" {
+    let routes = "IPv4-Routentabelle\n          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.50     35\n          0.0.0.0          0.0.0.0   Auf Verbindung         10.0.0.5      1\n"
+    assert windows_signature(routes) == "192.168.1.1=192.168.1.50"
+    let subs = "   MTU  MediaSenseState      Bytes In     Bytes Out  Interface\n------  ---------------  ------------  ------------  -------------\n  1500                1      30000000       2000000  Ethernet 2\n  1400                5          4096           512  vpn.example.com\n"
+    assert windows_counters(subs, "vpn.example.com") == .Some((4096u32, 512u32))
+    assert windows_counters(subs, "Ethernet 2") == .Some((30000000u32, 2000000u32))
+    assert windows_counters(subs, "example.com") is .None
+    assert ping_latency("Antwort von 10.0.0.1: Bytes=32 Zeit=12ms TTL=64") == .Some(12.0)
+    assert ping_latency("Reply from 10.0.0.1: bytes=32 time<1ms TTL=64") == .Some(1.0)
+    assert ping_latency("Request timed out.") is .None
+}
+
+test "openconnect's words" {
+    let pin = OPENCONNECT_PIN
+    assert wants_certificate("Certificate from VPN server \"vpn.example.com\" failed verification.")
+    assert certificate_digest("    --servercert $pin") == .Some(pin.clone())
+    assert certificate_digest("    --servercert pin-sha256:short") is .None
+    let line = "Configured as 10.0.0.5, with SSL connected and DTLS disabled"
+    assert is_up(line) && assigned_address(line) == .Some("10.0.0.5".clone())
+    assert interface_name("Using Wintun device 'vpn.example.com', index 17") == .Some("vpn.example.com".clone())
+    assert is_fatal(failure_reason("Failed to complete authentication", sample_server("a")) ?? "")
+    assert (failure_reason("getaddrinfo failed for host 'x': No such host is known.", sample_server("a")) ?? "").starts_with("Cannot resolve host")
+    let s = sample_server("a")
+    s.trusted_cert = .Some(pin.clone())
+    s.no_routes_dns = true
+    assert openconnect_args(s, "C:/x.cmd") == ["--protocol=fortinet".clone(), "--non-inter".clone(), "--passwd-on-stdin".clone(), "--user=me".clone(), "--servercert=$pin", "--script=C:/x.cmd".clone(), "https://vpn.example.com:443".clone()].to_vec()
+}
+
+test "SIMD chunk prefilter has zero false negatives across alignment boundaries" {
+    let noise: [u8] = "DEBUG:  packet frame seq=12345 len=1400 flags=0x10 ok\nDEBUG:  keepalive ok\n"
+    let (might, nls) = scan_chunk_simd(noise, false, true, false)
+    assert !might && nls == 2
+    assert count_newlines_simd(noise) == 2
+    assert is_blank_bytes("   \t\r\n") && !is_blank_bytes("  x ")
+
+    // Every trigger must be caught at every alignment offset (0..20) including across 16-byte SIMD boundaries.
+    let triggers = [
+        "Got addresses: [10.0.0.5], ns [1.1.1.1]",
+        "Using interface ppp0",
+        "Using Wintun device 'vpn', index 7",
+        "Configured as 10.0.0.5",
+        "Connected as 10.0.0.5",
+        "sudo: a password is required",
+        "user may not run sudo",
+        "user is not allowed to execute",
+    ]
+    for pad_len in 0..20u64 {
+        let pad = std.text.repeat("x", pad_len)
+        for t in triggers {
+            let line = "$pad$t\n"
+            let raw: [u8] = line
+            assert scan_chunk_simd(raw, false, false, false).0
+        }
+        let cert_line = "${pad}certificate digest is not in the local whitelist\n"
+        assert scan_chunk_simd(cert_line, false, true, false).0
+        let dig_line = "${pad}--trusted-cert $DIGEST\n"
+        assert scan_chunk_simd(dig_line, false, true, true).0
+    }
+}

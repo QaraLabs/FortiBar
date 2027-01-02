@@ -1,0 +1,34 @@
+Package {
+    name: "fortibar"
+    version: "2.0.0"
+    entry: "fortibar.main"
+    toolchain: "0.0.30"
+    deps: [Dep { name: "menubar", source: .Git { url: "https://github.com/lucilu1320/blood-menubar.git", tag: "v0.10.1" }, allow_ffi: true }, Dep { name: "objc", source: .Blood, allow_ffi: true }, Dep { name: "credentials", source: .Git { url: "https://github.com/msalexms/blood-credentials.git", tag: "v0.1.2" }, caps: [.Env, .Net, .Random], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            // net.blood
+            "sysctl", "if_nametoindex", "socket", "setsockopt", "sendto", "recv", "close", "notify_register_file_descriptor", "bind",
+            // vault.blood
+            "SecItemCopyMatching", "SecItemAdd", "SecItemUpdate", "SecItemDelete", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release",
+            "NSMutableDictionary", "dictionary", "setObject:forKey:", "NSString", "stringWithUTF8String:", "NSNumber", "numberWithBool:",
+            "NSData", "dataWithBytes:length:", "length", "getBytes:length:",
+            // socket.blood
+            "chmod", "pipe",
+            // helper.blood and host.blood, for Windows
+            "IsUserAnAdmin", "FreeConsole", "AttachConsole", "SetConsoleCtrlHandler", "GenerateConsoleCtrlEvent", "GetCurrentThreadId", "PostThreadMessageW", "GetMessageW", "DispatchMessageW", "QueryUnbiasedInterruptTime",
+            // form.blood
+            "NSAlert", "NSApplication", "NSButton", "NSDate", "NSMenu", "NSMenuItem", "NSPopUpButton", "NSSecureTextField", "NSTextField", "NSView",
+            "activateIgnoringOtherApps:", "addButtonWithTitle:", "addItem:", "addItemWithTitle:", "addItemWithTitle:action:keyEquivalent:", "addSubview:", "alloc",
+            "checkboxWithTitle:target:action:", "distantFuture", "finishLaunching", "getCString:maxLength:encoding:", "initWithFrame:", "initWithFrame:pullsDown:",
+            "initWithTitle:", "labelWithString:", "layout", "lengthOfBytesUsingEncoding:", "new", "nextEventMatchingMask:untilDate:inMode:dequeue:", "release",
+            "runModal", "sel_registerName", "selectItemWithTitle:", "sendEvent:", "setAccessibilityLabel:", "setAccessoryView:", "setAlignment:", "setFrame:",
+            "setInformativeText:", "setInitialFirstResponder:", "setMainMenu:", "setMessageText:", "setNextKeyView:", "setPlaceholderString:", "setState:",
+            "setStringValue:", "setSubmenu:", "sharedApplication", "state", "stringValue", "titleOfSelectedItem", "type", "window",
+            // app.blood
+            "NSWorkspace", "sharedWorkspace", "notificationCenter", "NSNotificationCenter", "defaultCenter", "addObserverForName:object:queue:usingBlock:", "_Block_copy",
+            "NSEvent", "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:", "postEvent:atStart:", "send",
+        ]
+        macos: Link { frameworks: ["AppKit", "Foundation", "Security"] }
+        windows: Link { libs: ["user32", "shell32", "kernel32"] }
+    }
+}

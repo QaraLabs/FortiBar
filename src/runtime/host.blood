@@ -1,0 +1,879 @@
+/// Runs the engine: waits for news, hands it over, and does what comes back. Everything that can block
+/// (the Keychain, sudo, openfortivpn, ping) is a job on another thread that posts what it found.
+namespace fortibar
+
+pub enum Mail {
+    Tunnel { event: Event }
+    /// config.json or a password changed.
+    Reload
+    /// Look at the permission and the passwords again.
+    Check
+    Checked { permission: Permission, binary: Option<str>, with_password: Vec<str> }
+    ClearStats
+    Say { title: str, text: str }
+}
+
+/// A notification, and until when the menu keeps it: dropping it lets the same one show again.
+@derive(std.Eq)
+pub struct Note { pub title: str, pub text: str, pub until: u64 }
+
+@derive(std.Eq)
+pub struct Card {
+    pub id: str, pub name: str, pub phase: str, pub waits: bool, pub since: Option<i64>
+    pub ip: Option<str>, pub iface: Option<str>, pub routes: Vec<str>, pub rx: u64, pub tx: u64, pub health: Health
+}
+
+/// What the menu shows. The engine's thread writes it, the main thread reads it.
+@derive(std.Eq)
+pub struct View {
+    pub config: Config = Config {}
+    pub cards: Vec<Card> = []
+    pub permission: Permission = .Unknown
+    pub binary: Option<str> = .None
+    pub with_password: Vec<str> = []
+    pub stats: Vec<Summary> = []
+    pub notes: Vec<Note> = []
+}
+
+/// Where jobs and the menu leave news for the engine's thread.
+pub linear struct Post { priv box: std.sync.Shared<std.sync.Channel<Mail>>, priv waker: std.sys.Waker }
+
+pub fn Post.new(move waker: std.sys.Waker) -> Post {
+    Post { box: std.sync.Shared.new<std.sync.Channel<Mail>>(std.sync.Channel.unbounded<Mail>()), waker: move waker }
+}
+pub fn Post.share(p: Post) -> Post { Post { box: p.box.share(), waker: p.waker.share() } }
+pub fn Post.leave(p: Post, move m: Mail) {
+    let slot: Option<Mail> = .Some(move m)
+    p.box.with { ch => if slot.take() is .Some(x) { let _ = ch.send(move x) } }
+    p.waker.wake()
+}
+pub fn Post.event(p: Post, move event: Event) { p.leave(.Tunnel { event: move event }) }
+pub fn Post.try_recv(p: Post) -> std.Result<Mail, std.sync.TryRecvError> { p.box.with { ch => ch.try_recv() } }
+pub fn Post.close(move p: Post) {
+    let Post { box, waker } = move p
+    std.sync.Shared.release_with(move box) { move ch => ch.release() }
+    waker.release()
+}
+
+/// Wakes the main thread to draw again. AppKit and Windows wait for messages of their own.
+pub linear struct Bell { pub waker: std.sys.Waker, pub thread: u32, pub ready: std.sync.Shared<std.sync.Atomic<bool>> }
+
+pub fn Bell.share(b: Bell) -> Bell { Bell { waker: b.waker.share(), thread: b.thread, ready: b.ready.share() } }
+pub fn Bell.close(move b: Bell) {
+    let Bell { waker, ready, .. } = move b
+    waker.release()
+    std.sync.Shared.release_atomic(move ready)
+}
+
+pub fn Bell.ring(b: Bell) needs { Signals, Messages } {
+    if !b.ready.with({ r => r.load(.Acquire) }) { return }
+    match std.os.target() { .MacOs => poke(), .Windows => { let _ = Messages.post(b.thread, 0, 0, 0) }, _ => b.waker.wake() }
+}
+
+@derive(Copy)
+@repr(C) pub struct Message { priv window: u64 = 0, priv message: u32 = 0, priv w: u64 = 0, priv l: i64 = 0, priv time: u32 = 0, priv x: i32 = 0, priv y: i32 = 0, priv extra: u32 = 0 }
+
+@target(os: "windows")
+pub shareable extern service Messages {
+    priv fn thread() -> u32 = "GetCurrentThreadId"
+    priv fn post(thread: u32, message: u32, w: u64, l: i64) -> i32 = "PostThreadMessageW"
+    priv fn next(mut m: Message, window: u64, first: u32, last: u32) -> i32 = "GetMessageW"
+    priv fn dispatch(m: Message) -> i64 = "DispatchMessageW"
+    /// Hundreds of nanoseconds that the computer was awake.
+    priv fn awake(mut t: u64) -> i32 = "QueryUnbiasedInterruptTime"
+}
+
+/// What can block, for another thread.
+priv enum Job { Do { effect: Effect }, Prepare { conn: u64, id: str, ready: bool }, LookAround }
+
+/// A tunnel's process and the pipe it prints to. The engine's thread waits on all of them at once.
+priv struct Runner { conn: u64, child: std.sys.IoChild, pipe: std.os.Fd, kept: std.bytes.Bytes, closed_at: u64 }
+
+/// A CLI client whose request did not arrive in a single non-blocking read.
+priv struct PendingClient { fd: std.os.Fd, buf: std.bytes.Bytes, deadline: u64, token: u64 }
+
+/// State handed to a worker thread.
+priv linear struct WorkerArgs {
+    home: Home
+    post: Post
+    queue: std.sync.Shared<std.sync.Channel<Job>>
+    busy: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv const MAX_WORKERS: u64 = 4
+priv const WORKER_STACK: u64 = 524_288
+
+/// How long what sudo said about the permission holds.
+priv const CHECK_HOLDS: u64 = 60_000_000_000
+
+/// Where the app lives, and how it reaches root.
+pub struct Home { pub paths: Paths, pub helper: Helper }
+
+/// What the engine's thread waits on besides its mail. -1 where the system had none to give.
+pub struct Ears { pub listener: i32, pub control: i32, pub signals: i32, pub network: i32 }
+
+priv const LISTENER: u64 = 1
+/// One byte each from a Mac's observers: `s`leep, `w`ake and `q`uit.
+priv const CONTROL: u64 = 2
+priv const SIGNALS: u64 = 3
+priv const NETWORK: u64 = 4
+priv const TUNNEL: u64 = 5
+priv const CLIENT_BASE: u64 = 100
+priv const CLIENT_LIMIT: u64 = 32
+priv const CLIENT_TIMEOUT: u64 = 5_000_000_000
+priv const CLIENT_MAX_BYTES: u64 = 65536
+
+priv fn clock() -> Now needs { std.sys.Clock } { Now { ns: std.sys.Clock.now(), wall: std.sys.Clock.wall().ns / 1_000_000_000 } }
+
+/// How long the computer has slept since some fixed point, in nanoseconds. A Mac says when it sleeps, so
+/// it isn't asked. A clock that is set ahead counts too, and only costs an early look at the tunnels.
+priv fn slept(now: Now) -> u64 needs { Messages, std.sys.Clock } {
+    match std.os.target() {
+        .MacOs => 0
+        .Windows => {
+            let awake: u64 = 0
+            let _ = Messages.awake(mut awake)
+            now.ns - std.num.min(awake * 100, now.ns)
+        }
+        _ => { let wall = std.sys.Clock.wall().ns.to_u64(); wall - std.num.min(now.ns, wall) }
+    }
+}
+/// A longer gap than this is a sleep.
+priv const NAP: u64 = 10_000_000_000
+/// How often to look at the network where nothing tells when it changes.
+priv const LOOK: u64 = 15_000_000_000
+
+priv struct Host {
+    e: Engine
+    permission: Permission = .Unknown
+    checked_at: u64 = 0
+    binary: Option<str> = .None
+    with_password: Vec<str> = []
+    stats: Vec<Summary> = []
+    notes: Vec<Note> = []
+    log_wall: i64 = -1
+    log_stamp: str = ""
+    log_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    shown: View = View {}
+    state: Option<State> = .None
+}
+
+priv fn enqueue(
+    queue: std.sync.Shared<std.sync.Channel<Job>>,
+    busy: std.sync.Shared<std.sync.Atomic<u64>>,
+    mut workers: Vec<std.sys.Thread<()>>,
+    home: Home,
+    post: Post,
+    move job: Job,
+) needs { Shell, std.sys.Net, std.sys.Poll, Kernel, Vault, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.sys.Threads } {
+    let slot: Option<Job> = .Some(move job)
+    let queued = queue.with { q => { if slot.take() is .Some(j) { let _ = q.send(move j) }; q.len() } }
+    let active = busy.with { b => b.load(.Relaxed) }
+    let count = workers.len_linear()
+    if count < MAX_WORKERS && active + queued > count {
+        let args = WorkerArgs { home: home.clone(), post: post.share(), queue: queue.share(), busy: busy.share() }
+        let opts = std.sys.Thread.Options { name: .Some("fortibar-work"), stack_bytes: .Some(WORKER_STACK) }
+        match std.sys.Thread.spawn(move args, opts, { move a => worker_loop(move a) }) {
+            .Ok(t) => workers.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let WorkerArgs { post: p, queue: q, busy: b, .. } = move arg
+                p.close()
+                std.sync.Shared.release_with(move q) { move ch => ch.release() }
+                std.sync.Shared.release_atomic(move b)
+            }
+        }
+    }
+}
+
+priv fn worker_loop(move a: WorkerArgs) needs { Shell, std.sys.Net, std.sys.Poll, Kernel, Vault, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
+    let WorkerArgs { home, post, queue, busy } = move a
+    defer {
+        post.close()
+        std.sync.Shared.release_with(move queue) { move ch => ch.release() }
+        std.sync.Shared.release_atomic(move busy)
+    }
+    while true {
+        let got = queue.with { q => try q.recv() }
+        let .Ok(job) = got else { break }
+        busy.with { b => { let _ = b.fetch_add(1, .Relaxed) } }
+        work(home, post, job)
+        busy.with { b => { let _ = b.fetch_sub(1, .Relaxed) } }
+    }
+}
+
+/// Reads from a non-blocking client socket; handles the request immediately if a full line or EOF arrived.
+/// Returns `true` when finished and the caller should close `fd`, `false` when more bytes are needed.
+priv fn try_client(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    token: str,
+    mut h: Host,
+    mut reload: bool,
+    now: Now,
+) -> bool needs { std.sys.Net } {
+    while buf.len() <= CLIENT_MAX_BYTES {
+        let n: u64 = std.sys.Net.recv(fd, mut buf) catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { return false } else { return true }
+        }
+        let view = buf.view_of()
+        if find_byte(view, '\n') is .Some(at) {
+            let text = std.text.from_utf8_lossy(view[..at])
+            respond_line(fd, text, token, { r => command_inline(r, mut h, mut reload, now) })
+            return true
+        }
+        if n == 0 {
+            if !view.is_empty() {
+                let text = std.text.from_utf8_lossy(view)
+                respond_line(fd, text, token, { r => command_inline(r, mut h, mut reload, now) })
+            }
+            return true
+        }
+    }
+    true
+}
+
+/// Runs until the app quits.
+pub fn run_engine(home: Home, post: Post, door: Door, ears: Ears, mut poller: std.sys.Poller, view: std.sync.Shared<std.sync.Mutex<View>>, view_gen: std.sync.Shared<std.sync.Atomic<u64>>, bell: Bell)
+    needs { Signals, Messages, Shell, Posix, std.sys.Net, Kernel, Vault, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Poll, std.os.Libc, std.sys.Threads }
+{
+    let h = Host { e: Engine { config: load_config(home.paths) } }
+    h.count(home, clock())
+    let readable = std.sys.Interest.of(.Readable)
+    for x in [(ears.listener, LISTENER), (ears.control, CONTROL), (ears.signals, SIGNALS), (ears.network, NETWORK)] {
+        if x.0 >= 0 { let _ = try std.sys.Poll.register(mut poller, x.0, std.sys.Token { raw: x.1 }, readable) }
+    }
+    h.e.on(look_at_network(), clock())
+    for s in h.e.config.servers.clone() { if s.auto_connect { h.e.on(.Connect { id: s.id.clone() }, clock()); if !h.e.config.allow_multiple_connections { break } } }
+
+    let events: Vec<std.sys.PollEvent> = []
+    let gap = slept(clock())
+    let queue = std.sync.Shared.new<std.sync.Channel<Job>>(std.sync.Channel.unbounded<Job>())
+    let busy = std.sync.Shared.new_atomic<u64>(0)
+    let workers = Vec.new_linear<std.sys.Thread<()>>()
+    let runners = Vec.new_linear<Runner>()
+    let clients = Vec.new_linear<PendingClient>()
+    let log_fd: Option<std.os.Fd> = .None
+    let log_size: u64 = 0
+    let log_checked_wall: i64 = -1
+    let log_flush_at: u64 = 0
+    let next_client_tok: u64 = CLIENT_BASE
+    enqueue(queue, busy, mut workers, home, post, .LookAround)
+    let dirty = true
+
+    while true {
+        while post.try_recv() is .Ok(m) {
+            dirty = true
+            match m {
+                .Tunnel { event } => h.e.on(event, clock())
+                .Reload => { h.e.config = load_config(home.paths); enqueue(queue, busy, mut workers, home, post, .LookAround) }
+                .Check => enqueue(queue, busy, mut workers, home, post, .LookAround)
+                .Checked { permission, binary, with_password } => { h.permission = permission; h.checked_at = clock().ns; h.binary = binary; h.with_password = with_password }
+                .ClearStats => { let _ = try std.sys.Fs.remove(home.paths.stats()); h.count(home, clock()) }
+                .Say { title, text } => h.note(title, text, clock())
+            }
+        }
+        let now = clock()
+        let napped = slept(now)
+        if napped > gap + NAP { h.e.on(.Wake, now); dirty = true }
+        gap = napped
+        if ears.network < 0 && !h.e.tunnels.is_empty() { h.e.on(look_at_network(), now); dirty = true }
+        let before_tick_out = h.e.out.len()
+        let traffic_moved = false
+        h.e.tick(now, { n =>
+            let c = counters_of(n)
+            if c is .Some(_) { traffic_moved = true }
+            c
+        })
+        if h.e.out.len() != before_tick_out || traffic_moved { dirty = true }
+        let effects = std.mem.take(mut h.e.out)
+        if !effects.is_empty() { dirty = true }
+        for f in move effects {
+            match f {
+                .Terminate { pid } => stop_process(pid)
+                .Notify { title, text } => h.note(title, text, now)
+                .Log { name, text } => h.log(name, text, now)
+                .LogChunk { name, text } => h.log_chunk(name, text, now)
+                .Pin { id, digest } => {
+                    let saved = try edit_config(home.paths) { mut c => for s in mut c.servers { if s.id == id { s.trusted_cert = .Some(digest.clone()) } } }
+                    if saved is .Err(_) { h.log("FortiBar", "ERROR: could not save the certificate in config.json", now) }
+                }
+                .Record { session } => {
+                    let all = with_session(load_sessions(home.paths), session.clone(), now.wall)
+                    if (try std.sys.write_text(home.paths.stats(), std.json.encode(all))) is .Err(_) { h.log("FortiBar", "ERROR: could not save stats.json", now) }
+                    h.count(home, now)
+                }
+                .PermissionChanged => { h.permission = .Unknown; enqueue(queue, busy, mut workers, home, post, .LookAround) }
+                .Prepare { conn, id } => enqueue(queue, busy, mut workers, home, post, .Prepare { conn, id: id.clone(), ready: h.permission.is_usable() && now.ns < h.checked_at + CHECK_HOLDS })
+                .Launch { conn, server, password } => if std.os.target() is .Windows {
+                    // It has no such pipes, so there a job reads.
+                    enqueue(queue, busy, mut workers, home, post, .Do { effect: .Launch { conn, server: server.clone(), password: password.clone() } })
+                } else {
+                    match try start_tunnel(home, conn, server, password) {
+                        .Ok(r) => {
+                            let _ = try std.sys.Poll.register_fd(mut poller, r.pipe.borrow(), std.sys.Token { raw: TUNNEL }, readable)
+                            h.e.on(.Started { conn, pid: r.child.pid().to_u64() }, now)
+                            runners.push_linear(move r)
+                        }
+                        .Err(x) => {
+                            h.e.on(.Output { conn, text: "ERROR: could not run ${vpn_name()}: ${x.kind.message()}" }, now)
+                            h.e.on(.Exited { conn, code: -1 }, now)
+                        }
+                    }
+                }
+                _ => enqueue(queue, busy, mut workers, home, post, .Do { effect: f })
+            }
+        }
+        // Flush buffered logs from engine effects immediately.
+        if !h.log_buf.is_empty() {
+            log_fd = flush_log(home.paths, mut h.log_buf, move log_fd, mut log_size, mut log_checked_wall, now.wall)
+            log_flush_at = 0
+        }
+        // What the tunnels' processes said, and whether they ended.
+        let ending = false
+        let burst_reading = false
+        for _ in 0..runners.len_linear() {
+            match try runners.remove(0) {
+                .Ok(r) => {
+                    if r.closed_at == 0 {
+                        let (alive, got_event, got_bytes, next_fd) = r.listen_inline(mut h, home.paths, move log_fd, mut log_size, mut log_checked_wall, now)
+                        log_fd = move next_fd
+                        if got_event { dirty = true }
+                        if got_bytes >= 8192 && !got_event { burst_reading = true }
+                        if !alive { let _ = try std.sys.Poll.deregister_fd(mut poller, r.pipe.borrow()); r.closed_at = now.ns }
+                    }
+                    let end: Option<std.sys.Exit> = r.child.try_wait() ?? .Some(.Unknown)
+                    if end is .Some(x) {
+                        if r.closed_at == 0 {
+                            let (_, _, _, next_fd) = r.listen_inline(mut h, home.paths, move log_fd, mut log_size, mut log_checked_wall, now)
+                            log_fd = move next_fd
+                            let _ = try std.sys.Poll.deregister_fd(mut poller, r.pipe.borrow())
+                        }
+                        h.e.on(.Exited { conn: r.conn, code: exit_code(x) }, now)
+                        dirty = true
+                        r.close()
+                    } else {
+                        ending = ending || r.closed_at != 0
+                        runners.push_linear(move r)
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        // Coalesce burst pipe reads into 256 KB writes (with a 2 ms flush deadline); flush normal logs immediately.
+        if !h.log_buf.is_empty() {
+            let due_flush = !burst_reading || h.log_buf.len() >= 262_144 || (log_flush_at != 0 && now.ns >= log_flush_at) || h.e.quitting
+            if due_flush {
+                log_fd = flush_log(home.paths, mut h.log_buf, move log_fd, mut log_size, mut log_checked_wall, now.wall)
+                log_flush_at = 0
+            } else if log_flush_at == 0 {
+                log_flush_at = now.ns + 2_000_000
+            }
+        } else {
+            log_flush_at = 0
+        }
+        // Drain any effects produced inline by Started / Output / Exited before sleeping.
+        if !h.e.out.is_empty() { continue }
+        let done = h.e.done(now)
+        if done || dirty || !h.notes.is_empty() {
+            h.publish(home, view, view_gen, bell, done, now)
+            dirty = false
+        }
+        if done { break }
+
+        let until = h.e.wakes_at()
+        if log_flush_at != 0 { until = .Some(std.num.min(until ?? std.u64.MAX, log_flush_at)) }
+        for n in h.notes { until = .Some(std.num.min(until ?? std.u64.MAX, n.until)) }
+        for i in 0..clients.len_linear() { until = .Some(std.num.min(until ?? std.u64.MAX, clients.view_linear()[i].deadline)) }
+        // The end follows the last word within moments.
+        if ending { until = .Some(std.num.min(until ?? std.u64.MAX, now.ns + 20_000_000)) }
+        if ears.network < 0 && !h.e.tunnels.is_empty() { until = .Some(std.num.min(until ?? std.u64.MAX, now.ns + LOOK)) }
+        let wait: Option<u64> = if until is .Some(t) { .Some(if t > now.ns { t - now.ns } else { 0 }) } else { .None }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, wait)
+        let after = clock()
+        let client_ready = false
+        for ev in events {
+            match ev.token.raw {
+                LISTENER => while accept(door.fd) is .Some(fd) {
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let buf = std.bytes.Bytes.with_capacity(256)
+                    let reload = false
+                    if try_client(fd, mut buf, door.token, mut h, mut reload, after) {
+                        std.sys.Net.close_quiet(move fd)
+                        if reload { h.e.config = load_config(home.paths); enqueue(queue, busy, mut workers, home, post, .LookAround); dirty = true }
+                    } else if clients.len_linear() < CLIENT_LIMIT {
+                        next_client_tok += 1
+                        let tok = next_client_tok
+                        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: tok }, readable)) is .Ok(_) {
+                            clients.push_linear(PendingClient { fd: move fd, buf: move buf, deadline: after.ns + CLIENT_TIMEOUT, token: tok })
+                        } else {
+                            std.sys.Net.close_quiet(move fd)
+                        }
+                    } else {
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                    if !h.e.out.is_empty() { dirty = true }
+                }
+                CONTROL => if std.os.target() is .MacOs {
+                    let b: [u8; 64] = [0; 64]
+                    let n = Kernel.receive(ears.control, mut b, 64, 0)
+                    for i in 0..std.num.max(n, 0).to_u64() {
+                        match b[i] { 's' => { h.e.on(.Sleep, after); dirty = true }, 'w' => { h.e.on(.Wake, after); dirty = true }, 'q' => { h.e.on(.Quit, after); dirty = true }, _ => {} }
+                    }
+                }
+                SIGNALS => { let _ = try std.sys.Poll.deregister(mut poller, ears.signals); h.e.on(.Quit, after); dirty = true }
+                NETWORK => {
+                    // What it says doesn't matter, only that it's read.
+                    let b: [u8; 8192] = [0; 8192]
+                    let _ = try std.os.Libc.read(ears.network, mut b)
+                    h.e.on(look_at_network(), after)
+                    dirty = true
+                }
+                t if t >= CLIENT_BASE => { client_ready = true }
+                _ => {}
+            }
+        }
+        if client_ready || clients.len_linear() > 0 {
+            for _ in 0..clients.len_linear() {
+                match try clients.remove(0) {
+                    .Ok(c) => {
+                        let reload = false
+                        let finished = after.ns >= c.deadline || try_client(c.fd, mut c.buf, door.token, mut h, mut reload, after)
+                        if reload { h.e.config = load_config(home.paths); enqueue(queue, busy, mut workers, home, post, .LookAround); dirty = true }
+                        if !h.e.out.is_empty() { dirty = true }
+                        if finished {
+                            let _ = try std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())
+                            let PendingClient { fd, .. } = move c
+                            std.sys.Net.close_quiet(move fd)
+                        } else {
+                            clients.push_linear(move c)
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+    }
+    match move log_fd { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+    clients.drain_with { move c =>
+        let PendingClient { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+    runners.drain_with { move r =>
+        let Runner { child, pipe, .. } = move r
+        std.sys.Fs.close_quiet(move pipe)
+        child.abort()
+    }
+    queue.with { q => q.close() }
+    workers.drain_with { move w => w.join() }
+    std.sync.Shared.release_with(move queue) { move ch => ch.release() }
+    std.sync.Shared.release_atomic(move busy)
+}
+
+priv fn look_at_network() -> Event needs { Kernel, std.sys.Fs, std.sys.Process } {
+    let signature = network_signature()
+    .Network { available: !signature.is_empty(), signature }
+}
+
+priv fn Host.note(mut h: Host, title: str, text: str, now: Now) { h.notes.push(Note { title: title.clone(), text: text.clone(), until: now.ns + 3_000_000_000 }) }
+
+priv fn Host.stamp(mut h: Host, wall: i64) -> str needs { std.sys.Clock } {
+    if h.log_wall != wall {
+        let t = std.time.Timestamp { ns: wall * 1_000_000_000 }
+        let at = std.time.local(t) ?? std.time.utc(t)
+        h.log_stamp = std.time.format_civil(at, "%Y-%m-%d %H:%M:%S")
+        h.log_wall = wall
+    }
+    h.log_stamp.clone()
+}
+
+priv fn Host.log(mut h: Host, name: str, text: str, now: Now) needs { std.sys.Clock } {
+    let stamp = h.stamp(now.wall)
+    h.log_buf.push_str(stamp)
+    h.log_buf.push_bytes(std.bytes.of_str(" ["))
+    h.log_buf.push_str(name)
+    h.log_buf.push_bytes(std.bytes.of_str("] "))
+    h.log_buf.push_str(text)
+    h.log_buf.push_byte('\n')
+}
+
+/// Formats a whole chunk of lines with a single cached timestamp, block-aligned NEON/SIMD newline scan,
+/// and 2 direct `memcpy`s per line into the pre-reserved `log_buf`.
+@overflow(wrap)
+priv fn Host.log_bytes_simd(mut h: Host, name: str, raw: [u8], nl_count: u64, now: Now) needs { std.sys.Clock } {
+    let stamp = h.stamp(now.wall)
+    let sep = "\n$stamp [$name] "
+    let sb: [u8] = sep
+    let pb = sb[1..]
+    let len = raw.len()
+    h.log_buf.reserve(len + (nl_count + 1) * sb.len() + 1)
+
+    let v_nl = std.simd.u8x16.splat('\n')
+    let line_start: u64 = 0
+    let wrote_any = false
+    let i: u64 = 0
+    while i + 16 <= len {
+        let eq = std.simd.u8x16.load_slice(raw, i) == v_nl
+        if std.simd.boolx16.any(eq) {
+            let mask = std.simd.boolx16.bitmask(eq)
+            while mask != 0 {
+                let nl = i + std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1)
+                let end = if nl > line_start && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+                let slice = raw[line_start..end]
+                line_start = nl + 1
+                if !is_blank_bytes(slice) {
+                    h.log_buf.push_bytes(if wrote_any { sb } else { pb })
+                    h.log_buf.push_bytes(slice)
+                    wrote_any = true
+                }
+            }
+        }
+        i += 16
+    }
+    while i < len {
+        if raw[i] == '\n' {
+            let end = if i > line_start && raw[i - 1] == '\r' { i - 1 } else { i }
+            let slice = raw[line_start..end]
+            line_start = i + 1
+            if !is_blank_bytes(slice) {
+                h.log_buf.push_bytes(if wrote_any { sb } else { pb })
+                h.log_buf.push_bytes(slice)
+                wrote_any = true
+            }
+        }
+        i += 1
+    }
+    if line_start < len {
+        let end = if raw[len - 1] == '\r' { len - 1 } else { len }
+        let slice = raw[line_start..end]
+        if !is_blank_bytes(slice) {
+            h.log_buf.push_bytes(if wrote_any { sb } else { pb })
+            h.log_buf.push_bytes(slice)
+            wrote_any = true
+        }
+    }
+    if wrote_any { h.log_buf.push_byte('\n') }
+}
+
+priv fn Host.log_chunk(mut h: Host, name: str, text: str, now: Now) needs { std.sys.Clock } {
+    let raw: [u8] = text
+    h.log_bytes_simd(name, raw, count_newlines_simd(raw), now)
+}
+
+/// Writes `buf` to the log using a kept-open descriptor, rotating at 2 MB.
+priv fn flush_log(p: Paths, mut buf: std.bytes.Bytes, move fd: Option<std.os.Fd>, mut size: u64, mut checked_wall: i64, wall: i64) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let cur: Option<std.os.Fd> = match move fd {
+        .Some(f) => {
+            // Re-stat at most once per second to notice if the file was removed externally.
+            let keep = true
+            if checked_wall != wall {
+                checked_wall = wall
+                if (try std.sys.Fs.stat(p.log)) is .Ok(st) { size = st.len } else { keep = false; size = 0 }
+            }
+            if !keep || size > 2_000_000 {
+                std.sys.Fs.close_quiet(move f)
+                if size > 2_000_000 { let _ = try std.sys.Fs.rename(p.log, "${p.log}.1"); size = 0 }
+                .None
+            } else {
+                .Some(move f)
+            }
+        }
+        .None => .None
+    }
+    let opened: Option<std.os.Fd> = match move cur {
+        .Some(f) => .Some(move f)
+        .None => {
+            if (try std.sys.Fs.stat(p.log)) is .Ok(st) {
+                if st.len > 2_000_000 { let _ = try std.sys.Fs.rename(p.log, "${p.log}.1"); size = 0 } else { size = st.len }
+            } else {
+                let _ = try std.sys.Fs.make_dir_all(p.log[..p.log.rfind("/") ?? 0].clone())
+                size = 0
+            }
+            if (try std.sys.Fs.open(p.log, .Append)) is .Ok(f) { checked_wall = wall; .Some(move f) } else { .None }
+        }
+    }
+    let out: Option<std.os.Fd> = match move opened {
+        .Some(f) => {
+            let written = buf.len()
+            if (try std.sys.Fs.write_all(f, buf.view_of())) is .Ok(_) {
+                size += written
+                .Some(move f)
+            } else {
+                std.sys.Fs.close_quiet(move f)
+                .None
+            }
+        }
+        .None => .None
+    }
+    buf.clear()
+    out
+}
+
+priv fn Host.count(mut h: Host, home: Home, now: Now) needs { std.sys.Fs, std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: now.wall * 1_000_000_000 }) ?? 0
+    h.stats = summaries(load_sessions(home.paths), 7, now.wall, offset)
+}
+
+/// Tells the menu and the command line what changed.
+priv fn Host.publish(mut h: Host, home: Home, view: std.sync.Shared<std.sync.Mutex<View>>, view_gen: std.sync.Shared<std.sync.Atomic<u64>>, bell: Bell, done: bool, now: Now) needs { Signals, Messages, std.sys.Fs, std.sys.Process } {
+    let state = state_of(h.e, std.sys.Process.pid().to_u64(), 0)
+    if done || h.state != .Some(state.clone()) {
+        // Without the file the app counts as not running.
+        if done { let _ = try std.sys.Fs.remove(home.paths.state()) } else {
+            let dated = state.clone()
+            dated.updated = iso(now.wall)
+            // Atomic but not synced, which takes 8 ms each time: it means nothing after a crash.
+            let _ = try std.sys.Fs.write_atomic(home.paths.state(), std.bytes.of_str(std.json.encode(dated)))
+        }
+        h.state = .Some(state)
+    }
+    h.notes = h.notes.filter { n => n.until > now.ns }
+    let next = View {
+        config: h.e.config.clone(), permission: h.permission, binary: h.binary.clone(), with_password: h.with_password.clone(), stats: h.stats.clone(), notes: h.notes.clone(),
+        cards: h.e.tunnels.map { t => Card {
+            id: t.server.id.clone(), name: t.server.name.clone(), phase: t.phase.word(), waits: t.phase is .Reconnecting { at: .None }, since: t.run.since,
+            ip: t.run.ip.clone(), iface: t.run.iface.clone(), routes: t.run.routes.clone(), rx: t.run.traffic.rx, tx: t.run.traffic.tx, health: t.run.health,
+        } }
+    }
+    if next == h.shown { return }
+    h.shown = next.clone()
+    std.sync.Shared.with_mutex(view) { mut v => v = next.clone() }
+    view_gen.with { g => { let _ = g.fetch_add(1, .Release) } }
+    bell.ring()
+}
+
+/// What is wrong with a command, or nothing once it's accepted. Runs directly on the engine thread.
+priv fn command_inline(r: Request, mut h: Host, mut reload: bool, now: Now) -> str {
+    let id = r.server.clone() ?? ""
+    match r.action {
+        "reload-config" => { reload = true }
+        "disconnect-all" => h.e.on(.DisconnectAll, now)
+        "disconnect" => { if id.is_empty() { return "disconnect needs a server id" }; h.e.on(.Disconnect { id }, now) }
+        "connect" => {
+            if h.e.config.server(id) is .None { return "unknown server id \"$id\"" }
+            h.e.on(.Connect { id }, now)
+        }
+        _ => return "invalid request"
+    }
+    ""
+}
+
+// Jobs
+
+priv fn work(home: Home, post: Post, job: Job) needs { Shell, std.sys.Net, std.sys.Poll, Kernel, Vault, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
+    match job {
+        .LookAround => look_around(home, post)
+        .Prepare { conn, id, ready } => prepare(home, post, conn, id, ready)
+        .Do { effect } => match effect {
+            .Launch { conn, server, password } => run_tunnel(home, post, conn, server, password)
+            .ForceStop { conn, pid } => {
+                let (lines, refused) = force_stop(home.helper, pid)
+                post.event(.ForceStopped { conn, lines })
+                if refused { post.leave(.Check) }
+            }
+            .AddRoutes { conn, routes, iface, ip } => add_routes(home, post, conn, routes, iface, ip)
+            .RemoveRoutes { routes, iface } => for r in routes { let _ = route(home, "delete", r, iface) }
+            .Probe { conn, iface, hosts, peer } => probe(post, conn, iface, hosts, peer)
+            _ => {}
+        }
+    }
+}
+
+priv fn look_around(home: Home, post: Post) needs { Shell, Vault, std.sys.Fs, std.sys.Process } {
+    let c = load_config(home.paths)
+    let binary = find_openfortivpn(c.openfortivpn_path)
+    post.leave(.Checked { permission: permission(home.helper, binary), binary, with_password: Vault.known(c.servers.map({ s => s.id.clone() })) })
+}
+
+/// Checks the permission first, for a clear message instead of sudo's, and reads the password.
+priv fn prepare(home: Home, post: Post, conn: u64, id: str, ready: bool) needs { Shell, Vault, std.sys.Fs, std.sys.Process } {
+    if !ready && !home.helper.is_ready() {
+        let outdated = permission(home.helper, .Some("")) is .Outdated
+        post.leave(.Check)
+        post.event(.Prepared { conn, password: "", problem: if outdated { "Administrator permission needs an update. Choose Update Permission in the menu." } else if std.os.target() is .Windows { "FortiBar is not running as administrator. Choose Restart as Administrator in the menu." } else { "Administrator permission not set up. Choose Set Up Permission in the menu." } })
+        return
+    }
+    let password = Vault.read(id)
+    let problem = if password.is_empty() { "No saved password: add it in the server's settings" } else { "" }
+    post.event(.Prepared { conn, password, problem })
+}
+
+/// The config goes to the helper on stdin, so the password never touches the disk.
+pub fn openfortivpn_config(s: Server, password: str) -> str {
+    let out = "host = ${s.host}\nport = ${s.port}\nusername = ${s.username}\npassword = $password\n"
+    if !s.cert().is_empty() { out.push("trusted-cert = ${s.cert()}\n") }
+    out
+}
+
+/// openconnect's arguments for a server. It asks for the password on stdin.
+pub fn openconnect_args(s: Server, script: str) -> Vec<str> {
+    let out = ["--protocol=fortinet".clone(), "--non-inter".clone(), "--passwd-on-stdin".clone(), "--user=${s.username}"].to_vec()
+    if !s.cert().is_empty() { out.push("--servercert=${s.cert()}") }
+    // Its own script sets routes and DNS. Ours only gives the interface its address.
+    if s.no_routes_dns { out.push("--script=$script") }
+    out.push("https://${s.host}:${s.port}")
+    out
+}
+
+priv const ADDRESS_ONLY: str = "@if \"%reason%\"==\"connect\" netsh interface ipv4 set address \"%TUNDEV%\" static %INTERNAL_IP4_ADDRESS% 255.255.255.255 store=active\r\n"
+
+priv fn exit_code(x: std.sys.Exit) -> i64 { match x { .Code { code } => code.to_i64(), .Signal { number } => number.to_i64(), .Unknown => -1 } }
+
+/// Starts openfortivpn through the helper. Its config goes in on stdin, and what it prints into a pipe.
+priv fn start_tunnel(home: Home, conn: u64, s: Server, password: str) -> Runner needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args = ["connect".clone()].to_vec()
+    if s.no_routes_dns { args.push("--no-routes"); args.push("--no-dns") }
+    let (program, all) = home.helper.with(args)
+    let ends: [i32; 2] = [-1, -1]
+    if Posix.make_pipe(mut ends) != 0 { fail std.sys.io(.Invalid, "pipe") }
+    let pipe = std.os.from_raw(ends[0])
+    errdefer std.sys.Fs.close_quiet(move pipe)
+    let theirs = std.os.from_raw(ends[1])
+    defer std.sys.Fs.close_quiet(move theirs)
+    // F_SETFD, FD_CLOEXEC: no other program gets them.
+    for end in ends { let _ = try std.os.Libc.fcntl(end, 2, 1) }
+    let _ = try std.os.fcntl_nonblocking(ends[0], true)
+    let cmd = std.sys.command(program)
+    cmd.args = all
+    // The child opens its own copy by this name, before the descriptors close for it.
+    let out = std.sys.Stream.File { path: "/dev/fd/${ends[1]}", append: true }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdout: out.clone(), stderr: out, ..std.sys.SpawnOptions.piped() })?
+    let config = openfortivpn_config(s, password)
+    // If the helper refuses early it says why, which is worth more than this error.
+    let _ = try child.write_all(std.bytes.of_str(config))
+    config.zeroize()
+    child.close_stdin()
+    Runner { conn, child: move child, pipe: move pipe, kept: std.bytes.Bytes.with_capacity(65536), closed_at: 0 }
+}
+
+/// Drains available pipe bytes up to 256 KB per tick before processing, avoiding tiny-read syscall
+/// churn during log floods. Ordinary chunks bypass UTF-8 allocation and engine dispatch via fused
+/// SIMD scanning. Answers `(still_open, produced_engine_event, bytes_processed, log_fd)`.
+priv fn Runner.listen_inline(
+    mut r: Runner,
+    mut h: Host,
+    paths: Paths,
+    move log_fd: Option<std.os.Fd>,
+    mut log_size: u64,
+    mut log_checked_wall: i64,
+    now: Now,
+) -> (bool, bool, u64, Option<std.os.Fd>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let produced_event = false
+    let still_open = true
+    let cur_fd = move log_fd
+    let end = false
+    // Drain non-blocking pipe up to 256 KB before scanning/flushing.
+    while r.kept.len() < 262_144 {
+        let want = 262_144 - r.kept.len()
+        let n: u64 = r.kept.read_from_fd_upto(r.pipe, want) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0 }
+        }
+        if n == 0 { end = true; still_open = false; break }
+    }
+    let text = r.kept.view_of()
+    let cut = text.len()
+    if !end && cut < 262_144 { while cut > 0 && text[cut - 1] != '\n' { cut -= 1 } }
+    if cut > 0 {
+        let chunk = text[..cut]
+        let handled_fast = false
+        if h.e.tunnels.find_index({ t => t.run.conn == r.conn }) is .Some(i) {
+            let check_connect = (h.e.tunnels[i].phase is .Connecting) && !h.e.tunnels[i].run.failed && !h.e.tunnels[i].run.retry
+            let needs_cert = h.e.tunnels[i].server.trusted_cert is .None || (if h.e.tunnels[i].server.trusted_cert is .Some(c) { c.is_empty() } else { true })
+            let (might, nl_count) = scan_chunk_simd(chunk, check_connect, needs_cert, h.e.tunnels[i].run.awaiting_digest)
+            if !might {
+                let name = h.e.tunnels[i].server.name.clone()
+                h.log_bytes_simd(name, chunk, nl_count, now)
+                handled_fast = true
+            }
+        }
+        if !handled_fast {
+            h.e.on(.Output { conn: r.conn, text: std.text.from_utf8_lossy(chunk) }, now)
+            produced_event = true
+        }
+        r.kept.consume(cut)
+        if h.log_buf.len() >= 262_144 {
+            cur_fd = flush_log(paths, mut h.log_buf, move cur_fd, mut log_size, mut log_checked_wall, now.wall)
+        }
+    }
+    (still_open, produced_event, cut, move cur_fd)
+}
+
+/// Lets go of a process that has ended.
+priv fn Runner.close(move r: Runner) needs { std.sys.Fs, std.sys.Process } {
+    let Runner { child, pipe, .. } = move r
+    std.sys.Fs.close_quiet(move pipe)
+    let _ = try child.wait()
+}
+
+/// Posts the whole lines in `kept`, and all of it at the `end`. A line without an end isn't kept forever.
+priv fn say_lines(mut kept: std.bytes.Bytes, post: Post, conn: u64, end: bool) {
+    let text = kept.view_of()
+    let n = text.len()
+    if !end && n < 65536 { while n > 0 && text[n - 1] != '\n' { n -= 1 } }
+    if n == 0 { return }
+    post.event(.Output { conn, text: std.text.from_utf8_lossy(text[..n]) })
+    kept.consume(n)
+}
+
+/// Runs openconnect to its end, and passes on what it says.
+priv fn run_tunnel(home: Home, post: Post, conn: u64, s: Server, password: str) needs { std.sys.Process, std.sys.Fs } {
+    let code = try { stream_tunnel(home, post, conn, s, password)? } catch {
+        std.sys.IoError { kind, .. } => { post.event(.Output { conn, text: "ERROR: could not run ${vpn_name()}: ${kind.message()}" }); -1 }
+    }
+    post.event(.Exited { conn, code })
+}
+
+priv fn stream_tunnel(home: Home, post: Post, conn: u64, s: Server, password: str) -> i64 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let script = "${home.paths.dir}/address-only.cmd"
+    if s.no_routes_dns { std.sys.write_text(script, ADDRESS_ONLY)? }
+    let cmd = std.sys.command(find_openfortivpn(load_config(home.paths).openfortivpn_path) ?? "openconnect")
+    cmd.args = openconnect_args(s, script)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+    post.event(.Started { conn, pid: child.pid().to_u64() })
+    let _ = try child.write_all(std.bytes.of_str("$password\n"))
+    child.close_stdin()
+    let kept = std.bytes.Bytes.new()
+    let read = try {
+        while true {
+            let n = child.read_stdout_some(mut kept)?
+            say_lines(mut kept, post, conn, n == 0)
+            if n == 0 { break }
+        }
+    }
+    if read is .Err(e) { child.abort(); fail e }
+    exit_code(child.wait()?)
+}
+
+/// Changes a route, through the helper, which checks both. Answers what is wrong, or nothing.
+priv fn route(home: Home, verb: str, cidr: str, iface: str) -> str needs { std.sys.Process } {
+    let r = if std.os.target() is .Windows && home.helper == real_helper() {
+        run("netsh", ["interface".clone(), "ipv4".clone(), (if verb == "change" { "set" } else { verb }).clone(), "route".clone(), "prefix=$cidr", "interface=$iface", "store=active"].to_vec(), 10)
+    } else { home.helper.run(["route".clone(), verb.clone(), cidr.clone(), iface.clone()].to_vec(), 10) }
+    if r.code == 0 { "" } else if r.out.trim().is_empty() { "exit code ${r.code}" } else { r.out.trim() }
+}
+
+priv fn add_routes(home: Home, post: Post, conn: u64, routes: Vec<str>, iface: Option<str>, ip: Option<str>) needs { Kernel, std.sys.Process } {
+    let found: Option<str> = if iface is .Some(n) { .Some(n.clone()) } else if ip is .Some(a) { ppp_with(a) } else { .None }
+    let .Some(name) = found else {
+        post.event(.Routed { conn, cidr: std.text.join(routes, ", "), iface: "?", problem: "could not determine the ppp interface" })
+        return
+    }
+    if iface is .None { post.event(.Routed { conn, cidr: "", iface: name.clone(), problem: "" }) }
+    for cidr in routes {
+        let problem = route(home, "add", cidr, name)
+        // One that is left from an earlier session now goes through this tunnel.
+        if problem.contains("File exists") { problem = route(home, "change", cidr, name) }
+        post.event(.Routed { conn, cidr: cidr.clone(), iface: name.clone(), problem })
+    }
+}
+
+priv fn probe(post: Post, conn: u64, iface: Option<str>, hosts: Vec<str>, peer: bool) needs { Kernel, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let tried: Vec<str> = []
+    if peer && iface is .Some(n) && far_end(n) is .Some(f) { tried.push(f) }
+    for x in hosts { tried.push(x.clone()) }
+    for x in tried {
+        if ping(x, iface) is .Some(ms) { post.event(.Probed { conn, tried: tried.clone(), by: .Some(x.clone()), ms: .Some(ms) }); return }
+    }
+    post.event(.Probed { conn, tried: tried.clone(), by: .None, ms: .None })
+}
