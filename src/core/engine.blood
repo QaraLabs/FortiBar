@@ -1,0 +1,706 @@
+/// The tunnels, as a state machine: events go in, effects come out, and the clock is an argument. It
+/// touches no process, file or network itself, so its tests need no VPN.
+namespace fortibar
+
+/// `ns` counts while the Mac is awake and times everything. `wall` is the date, in seconds since 1970.
+@derive(Copy)
+pub struct Now { pub ns: u64, pub wall: i64 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Phase {
+    Connecting
+    Connected
+    Disconnecting
+    /// The next attempt, or `None` while waiting for the network or for the Mac to wake.
+    Reconnecting { at: Option<u64> }
+}
+
+pub fn Phase.word(p: Phase) -> str {
+    match p { .Connecting => "connecting", .Connected => "connected", .Disconnecting => "disconnecting", .Reconnecting { .. } => "reconnecting" }
+}
+
+/// What belongs to one openfortivpn process. A new attempt starts with a new one.
+pub struct Run {
+    /// Names the attempt, so news of an earlier one is told apart. 0: none.
+    pub conn: u64 = 0
+    /// sudo's pid, 0 until it runs.
+    pub pid: u64 = 0
+    /// The process was asked for, and will report its end.
+    launched: bool = false
+    /// A failure was already reported, so the exit stays quiet.
+    failed: bool = false
+    fatal: bool = false
+    /// The gateway's certificate is unknown, and its digest comes on a later line.
+    awaiting_digest: bool = false
+    /// The certificate was just pinned: try again once this process is gone.
+    retry: bool = false
+    /// When to give up on connecting, to force a stop, and to forget a process that won't report.
+    give_up_at: Option<u64> = .None
+    stop_at: Option<u64> = .None
+    drop_at: Option<u64> = .None
+    forced: bool = false
+
+    pub ip: Option<str> = .None
+    pub iface: Option<str> = .None
+    nameservers: Vec<str> = []
+    pub since: Option<i64> = .None
+    pub routes: Vec<str> = []
+    pub traffic: Traffic = Traffic {}
+    pub health: Health = .Unknown
+    tracker: Tracker = Tracker {}
+    target: Option<str> = .None
+    probing: bool = false
+    probe_at: Option<u64> = .None
+    /// Probe often until then.
+    burst_until: u64 = 0
+    unhealthy: bool = false
+    told_unresponsive: bool = false
+    rx_at_probe: u64 = 0
+}
+
+pub struct Tunnel {
+    pub server: Server
+    pub phase: Phase = .Connecting
+    /// Reconnects in a row, 0 outside a reconnect cycle.
+    pub attempt: u64 = 0
+    pub run: Run = Run {}
+    /// A drop that is being retried: when to say so, and whether that happened.
+    notice_at: Option<u64> = .None
+    told: bool = false
+    /// Restarts by the health check lately, so each waits longer.
+    restarts: u64 = 0
+    restarted_at: u64 = 0
+}
+
+pub enum Event {
+    Connect { id: str }
+    Disconnect { id: str }
+    DisconnectAll
+    Quit
+    /// The saved password, or why the attempt can't start.
+    Prepared { conn: u64, password: str, problem: str }
+    Started { conn: u64, pid: u64 }
+    Output { conn: u64, text: str }
+    Exited { conn: u64, code: i64 }
+    Routed { conn: u64, cidr: str, iface: str, problem: str }
+    Probed { conn: u64, tried: Vec<str>, by: Option<str>, ms: Option<f64> }
+    /// The force stop is done, with what to log.
+    ForceStopped { conn: u64, lines: Vec<str> }
+    Network { available: bool, signature: str }
+    Sleep
+    Wake
+}
+
+pub enum Effect {
+    Prepare { conn: u64, id: str }
+    Launch { conn: u64, server: Server, password: str }
+    Terminate { pid: u64 }
+    ForceStop { conn: u64, pid: u64 }
+    AddRoutes { conn: u64, routes: Vec<str>, iface: Option<str>, ip: Option<str> }
+    RemoveRoutes { routes: Vec<str>, iface: str }
+    Probe { conn: u64, iface: Option<str>, hosts: Vec<str>, peer: bool }
+    Notify { title: str, text: str }
+    Log { name: str, text: str }
+    LogChunk { name: str, text: str }
+    /// Save the digest in config.json.
+    Pin { id: str, digest: str }
+    Record { session: Session }
+    /// sudo refused, so what is known about the permission is out of date.
+    PermissionChanged
+}
+
+pub struct Failure { pub message: str, pub at: i64 }
+
+pub struct Engine {
+    pub config: Config
+    pub tunnels: Vec<Tunnel> = []
+    /// The last failure of each server, until its next connect.
+    pub errors: Map<str, Failure> = Map.new()
+    pub out: Vec<Effect> = []
+    pub quitting: bool = false
+    /// With one connection at a time: what to connect once the others are gone.
+    next: Option<str> = .None
+    last_conn: u64 = 0
+    online: bool = true
+    asleep: bool = false
+    /// The network we were on, to notice a switch.
+    signature: Option<str> = .None
+    sample_at: u64 = 0
+    /// After waking, when to retry.
+    retry_at: Option<u64> = .None
+    quit_by: u64 = 0
+}
+
+priv const S: u64 = 1_000_000_000
+/// Before each reconnect; the last one repeats.
+pub const DELAYS: [u64; 6] = [2, 5, 10, 20, 30, 60]
+priv const CONNECT_LIMIT: u64 = 30 * S
+/// How long openfortivpn has to stop before it's killed, and then to report its end.
+priv const GRACE: u64 = 5 * S
+priv const FORCED_GRACE: u64 = 3 * S
+priv const QUIT_LIMIT: u64 = 9 * S
+/// A drop that is fixed sooner stays quiet.
+priv const NOTICE_DELAY: u64 = 120 * S
+priv const RESTART_WINDOW: u64 = 600 * S
+/// The kernel's 32-bit counters wrap at 4 GiB, so this is accurate even above 2 Gbit/s.
+priv const SAMPLE: u64 = 15 * S
+priv const FIRST_PROBE: u64 = 5 * S
+priv const PROBE: u64 = 20 * S
+priv const PROBE_FAILING: u64 = 5 * S
+priv const PROBE_BURST: u64 = 3 * S
+priv const BURST: u64 = 30 * S
+/// Wi-Fi and DNS need a moment after waking.
+priv const SETTLE: u64 = 3 * S
+
+priv fn due(at: Option<u64>, now: Now) -> bool { if at is .Some(t) { now.ns >= t } else { false } }
+
+fn Engine.log(mut e: Engine, name: str, text: str) { e.out.push(.Log { name: name.clone(), text: text.clone() }) }
+fn Engine.notify(mut e: Engine, title: str, text: str) { e.out.push(.Notify { title: title.clone(), text: text.clone() }) }
+
+pub fn Engine.find(e: Engine, id: str) -> Option<u64> { e.tunnels.find_index({ t => t.server.id == id }) }
+fn Engine.of_conn(e: Engine, conn: u64) -> Option<u64> { e.tunnels.find_index({ t => t.run.conn == conn }) }
+fn Engine.reconnects(e: Engine, id: str) -> bool { if e.config.server(id) is .Some(s) { s.auto_reconnect } else { false } }
+
+pub fn Engine.fail_with(mut e: Engine, id: str, name: str, why: str, now: Now) {
+    e.errors.insert(id.clone(), Failure { message: why.clone(), at: now.wall })
+    e.log(name, "ERROR: $why")
+}
+
+pub fn Engine.on(mut e: Engine, move ev: Event, now: Now) {
+    match ev {
+        .Connect { id } => e.connect(id, now)
+        .Disconnect { id } => e.disconnect(id, now)
+        .DisconnectAll => {
+            e.next = .None
+            for id in e.tunnels.map({ t => t.server.id.clone() }) { e.disconnect(id, now) }
+        }
+        .Quit => e.quit(now)
+        .Prepared { conn, password, problem } => e.prepared(conn, password, problem, now)
+        .Started { conn, pid } => {
+            let .Some(i) = e.of_conn(conn) else { return }
+            e.tunnels[i].run.pid = pid
+            // Disconnected while it was starting.
+            if e.tunnels[i].run.stop_at is .Some(_) { e.out.push(.Terminate { pid }) }
+        }
+        .Output { conn, text } => e.output(conn, text, now)
+        .Exited { conn, code } => e.exited(conn, code, now)
+        .Routed { conn, cidr, iface, problem } => e.routed(conn, cidr, iface, problem)
+        .Probed { conn, tried, by, ms } => e.probed(conn, tried, by, ms, now)
+        .ForceStopped { conn, lines } => {
+            let .Some(i) = e.of_conn(conn) else { return }
+            for l in lines { e.log(e.tunnels[i].server.name.clone(), l) }
+            e.tunnels[i].run.drop_at = .Some(now.ns + FORCED_GRACE)
+        }
+        .Network { available, signature } => e.network(available, signature, now)
+        .Sleep => {
+            e.asleep = true
+            for name in e.names() { e.log(name, "Going to sleep: health check and reconnects paused") }
+        }
+        .Wake => e.wake(now)
+    }
+    e.follow_up(now)
+}
+
+fn Engine.forget(mut e: Engine, i: u64) { let _ = try e.tunnels.remove(i) }
+fn Engine.names(e: Engine) -> Vec<str> { e.tunnels.map({ t => t.server.name.clone() }) }
+
+/// Connects the server that waited for the others to go.
+fn Engine.follow_up(mut e: Engine, now: Now) {
+    if !e.tunnels.is_empty() || e.quitting { return }
+    if e.next.take() is .Some(id) { e.connect(id, now) }
+}
+
+// Connecting
+
+fn Engine.connect(mut e: Engine, id: str, now: Now) {
+    if e.quitting || e.find(id) is .Some(_) { return }
+    let .Some(s) = e.config.server(id) else { return }
+    if !e.config.allow_multiple_connections && !e.tunnels.is_empty() {
+        e.log(s.name, "Switching: disconnecting current tunnel first")
+        for other in e.tunnels.map({ t => t.server.id.clone() }) { e.disconnect(other, now) }
+        e.next = .Some(id.clone())
+        return
+    }
+    let _ = e.errors.remove(id)
+    e.log(s.name, "Connecting to ${s.name}...")
+    e.tunnels.push(Tunnel { server: s })
+    e.begin(e.tunnels.len() - 1)
+}
+
+/// Starts a new attempt for a tunnel that is already listed.
+fn Engine.begin(mut e: Engine, i: u64) {
+    e.last_conn += 1
+    let conn = e.last_conn
+    e.tunnels[i].phase = .Connecting
+    e.tunnels[i].run = Run { conn }
+    e.out.push(.Prepare { conn, id: e.tunnels[i].server.id.clone() })
+}
+
+fn Engine.prepared(mut e: Engine, conn: u64, password: str, problem: str, now: Now) {
+    // Gone if the user cancelled meanwhile.
+    let .Some(i) = e.of_conn(conn) else { return }
+    if !problem.is_empty() { e.failed(i, problem, false, now); return }
+    let s = e.tunnels[i].server.clone()
+    // It would add options of its own to a config that root reads.
+    if has_break(s.host) || has_break(s.username) || has_break(password) || has_break(s.cert()) {
+        e.failed(i, "Host, username, password or certificate contains a line break", false, now)
+        return
+    }
+    if s.no_routes_dns { e.log(s.name, "Routes and DNS left untouched (--no-routes --no-dns)") }
+    e.tunnels[i].run.launched = true
+    e.tunnels[i].run.give_up_at = .Some(now.ns + CONNECT_LIMIT)
+    e.out.push(.Launch { conn, server: s, password: password.clone() })
+}
+
+fn Engine.output(mut e: Engine, conn: u64, text: str, now: Now) {
+    let .Some(i) = e.of_conn(conn) else { return }
+    let raw: [u8] = text
+    let len = raw.len()
+    let name = e.tunnels[i].server.name.clone()
+    let needs_cert = e.tunnels[i].server.trusted_cert is .None || (if e.tunnels[i].server.trusted_cert is .Some(c) { c.is_empty() } else { true })
+    let log_start: u64 = 0
+    let has_nonblank = false
+    let pos: u64 = 0
+    while pos < len {
+        let line_start = pos
+        while pos < len && raw[pos] != '\n' { pos += 1 }
+        let line_end = if pos > line_start && raw[pos - 1] == '\r' { pos - 1 } else { pos }
+        let next_pos = if pos < len { pos + 1 } else { pos }
+        pos = next_pos
+        let slice = raw[line_start..line_end]
+        if is_blank_bytes(slice) { continue }
+        has_nonblank = true
+        let check_connect = (e.tunnels[i].phase is .Connecting) && !e.tunnels[i].run.failed && !e.tunnels[i].run.retry
+        if !line_might_matter(slice, check_connect, needs_cert, e.tunnels[i].run.awaiting_digest) { continue }
+
+        // Flush log lines up through this line before any effect this line emits.
+        e.out.push(.LogChunk { name: name.clone(), text: text[log_start..next_pos].clone() })
+        log_start = next_pos
+        has_nonblank = false
+
+        let line = text[line_start..line_end].clone()
+        if needs_password(line) { e.out.push(.PermissionChanged) }
+
+        // Trust on first use. A pinned certificate that stops matching is an error instead.
+        if needs_cert {
+            if wants_certificate(line) { e.tunnels[i].run.awaiting_digest = true; continue }
+            if e.tunnels[i].run.awaiting_digest && certificate_digest(line) is .Some(d) {
+                e.tunnels[i].run.awaiting_digest = false
+                needs_cert = false
+                e.pin(i, d, now)
+                continue
+            }
+        }
+        if e.tunnels[i].run.retry { continue }
+
+        if assigned_address(line) is .Some(ip) {
+            e.tunnels[i].run.ip = .Some(ip)
+            e.tunnels[i].run.nameservers = assigned_nameservers(line)
+        }
+        if interface_name(line) is .Some(n) { e.tunnels[i].run.iface = .Some(n) }
+
+        // After a failure the process is already stopping: coming up now would make its exit a drop.
+        if !(e.tunnels[i].phase is .Connecting) || e.tunnels[i].run.failed { continue }
+        if is_up(line) {
+            e.up(i, now)
+        } else {
+            let s = e.tunnels[i].server.clone()
+            if failure_reason(line, s) is .Some(why) { e.failed(i, why, is_fatal(why), now) }
+        }
+        // `i` stays valid because `failed` only removes when `!launched`, which cannot emit output.
+        let .Some(idx) = e.of_conn(conn) else { return }
+        i = idx
+    }
+    if has_nonblank && log_start < len {
+        e.out.push(.LogChunk { name, text: if log_start == 0 { text.clone() } else { text[log_start..len].clone() } })
+    }
+}
+
+fn Engine.pin(mut e: Engine, i: u64, digest: str, now: Now) {
+    let id = e.tunnels[i].server.id.clone()
+    let .Some(at) = e.config.servers.find_index({ s => s.id == id }) else { return }
+    e.config.servers[at].trusted_cert = .Some(digest.clone())
+    e.tunnels[i].server.trusted_cert = .Some(digest.clone())
+    e.out.push(.Pin { id, digest: digest.clone() })
+    e.log(e.tunnels[i].server.name.clone(), "First connection: trusting the gateway certificate (sha256 $digest) and retrying")
+    e.tunnels[i].run.retry = true
+    e.tunnels[i].run.failed = true
+    e.terminate(i, now)
+}
+
+fn Engine.up(mut e: Engine, i: u64, now: Now) {
+    let again = e.tunnels[i].attempt > 0
+    let told = e.tunnels[i].told
+    e.tunnels[i].phase = .Connected
+    e.tunnels[i].attempt = 0
+    e.tunnels[i].notice_at = .None
+    e.tunnels[i].told = false
+    e.tunnels[i].run.since = .Some(now.wall)
+    e.tunnels[i].run.give_up_at = .None
+    e.tunnels[i].run.probe_at = .Some(now.ns + FIRST_PROBE)
+    e.sample_at = now.ns
+    let s = e.tunnels[i].server.clone()
+    // A quick reconnect stays silent unless the drop was announced.
+    if !again || told { e.notify(if again { "VPN Reconnected" } else { "VPN Connected" }, s.name) }
+    // Without routes the job still finds the interface, if nothing named it.
+    if !s.routes().is_empty() || e.tunnels[i].run.iface is .None {
+        e.out.push(.AddRoutes { conn: e.tunnels[i].run.conn, routes: s.routes(), iface: e.tunnels[i].run.iface.clone(), ip: e.tunnels[i].run.ip.clone() })
+    }
+}
+
+fn Engine.routed(mut e: Engine, conn: u64, cidr: str, iface: str, problem: str) {
+    // If the tunnel is gone, the kernel removed the route with its interface.
+    let .Some(i) = e.of_conn(conn) else { return }
+    let name = e.tunnels[i].server.name.clone()
+    if problem.is_empty() { e.tunnels[i].run.iface = .Some(iface.clone()) }
+    if cidr.is_empty() { return }
+    if problem.is_empty() {
+        e.tunnels[i].run.routes.push(cidr.clone())
+        e.log(name, "Route added: $cidr via $iface")
+        return
+    }
+    e.log(name, "ERROR: could not add route $cidr via $iface: $problem")
+    if needs_password(problem) {
+        e.out.push(.PermissionChanged)
+        e.log(name, "Static routes need permission: open the Permission menu")
+        e.notify("Static routes not added", "$name: update the permission in the menu")
+    }
+}
+
+// Stopping
+
+fn Engine.disconnect(mut e: Engine, id: str, now: Now) {
+    let .Some(i) = e.find(id) else { return }
+    let name = e.tunnels[i].server.name.clone()
+    if !e.tunnels[i].run.launched {
+        // Reading the password, or waiting to reconnect: dropping the entry cancels it.
+        if e.tunnels[i].phase is .Reconnecting { .. } { e.log(name, "Auto-reconnect cancelled") }
+        e.forget(i)
+        return
+    }
+    e.tunnels[i].phase = .Disconnecting
+    e.log(name, "Disconnecting...")
+    e.terminate(i, now)
+}
+
+/// sudo passes SIGTERM on to openfortivpn, which then restores routes and DNS.
+fn Engine.terminate(mut e: Engine, i: u64, now: Now) {
+    if e.tunnels[i].run.pid != 0 { e.out.push(.Terminate { pid: e.tunnels[i].run.pid }) }
+    if e.tunnels[i].run.stop_at is .None { e.tunnels[i].run.stop_at = .Some(now.ns + GRACE) }
+}
+
+fn Engine.quit(mut e: Engine, now: Now) {
+    if e.quitting { return }
+    e.quitting = true
+    e.quit_by = now.ns + QUIT_LIMIT
+    for id in e.tunnels.map({ t => t.server.id.clone() }) {
+        if e.find(id) is .Some(i) { e.record(i, .Quit, now) }
+        e.disconnect(id, now)
+    }
+}
+
+/// Whether the app can end.
+pub fn Engine.done(e: Engine, now: Now) -> bool { e.quitting && (e.tunnels.is_empty() || now.ns >= e.quit_by) }
+
+/// A failure of the attempt at `i`. Its process, if there is one, is stopped first.
+fn Engine.failed(mut e: Engine, i: u64, why: str, fatal: bool, now: Now) {
+    let s = e.tunnels[i].server.clone()
+    e.fail_with(s.id, s.name, why, now)
+    // While reconnecting the log is enough.
+    if e.tunnels[i].attempt == 0 || fatal {
+        e.notify("Connection Failed", "${s.name}: ${why[..why.floor_char_boundary(std.num.min(why.len(), 100))]}")
+    }
+    if !e.tunnels[i].run.launched { e.forget(i); return }
+    e.tunnels[i].run.failed = true
+    e.tunnels[i].run.fatal = fatal
+    e.terminate(i, now)
+}
+
+/// Saves the connection once, with how it ended.
+fn Engine.record(mut e: Engine, i: u64, by: End, now: Now) {
+    let .Some(start) = e.tunnels[i].run.since else { return }
+    e.tunnels[i].run.since = .None
+    let t = e.tunnels[i].run.traffic
+    e.out.push(.Record { session: Session { server_id: e.tunnels[i].server.id.clone(), server_name: e.tunnels[i].server.name.clone(), start: iso(start), end: iso(now.wall), rx: t.rx, tx: t.tx, by } })
+}
+
+/// Lets go of the process at `i`. `keep` leaves the entry for another attempt.
+fn Engine.finish(mut e: Engine, i: u64, keep: bool, now: Now) {
+    e.record(i, if e.tunnels[i].run.unhealthy { End.Unresponsive } else if e.tunnels[i].phase is .Connected { End.Dropped } else { End.User }, now)
+    if e.tunnels[i].run.iface is .Some(n) && !e.tunnels[i].run.routes.is_empty() {
+        e.out.push(.RemoveRoutes { routes: e.tunnels[i].run.routes.clone(), iface: n.clone() })
+    }
+    e.tunnels[i].run = Run {}
+    if !keep { e.forget(i) }
+}
+
+fn Engine.exited(mut e: Engine, conn: u64, code: i64, now: Now) {
+    let .Some(i) = e.of_conn(conn) else { return }
+    let id = e.tunnels[i].server.id.clone()
+    let name = e.tunnels[i].server.name.clone()
+    let was = e.tunnels[i].phase
+    let in_cycle = e.tunnels[i].attempt > 0
+    let quiet = e.tunnels[i].run.failed
+    let unhealthy = e.tunnels[i].run.unhealthy
+
+    if e.tunnels[i].run.retry && was is .Connecting { e.finish(i, true, now); e.begin(i); return }
+
+    let dropped = was is .Connected || was is .Connecting && in_cycle
+    let again = dropped && !e.tunnels[i].run.fatal && !e.quitting && e.reconnects(id)
+    e.finish(i, again, now)
+
+    match was {
+        .Connecting if !quiet => {
+            let why = "${vpn_name()} exited with code $code"
+            e.errors.insert(id, Failure { message: why.clone(), at: now.wall })
+            e.log(name, "ERROR: Connection failed (exit code: $code)")
+            if !in_cycle { e.notify("Connection Failed", "$name: $why") }
+        }
+        .Connected => {
+            e.log(name, "Disconnected (exit code: $code)")
+            if !again { e.notify("VPN Disconnected", name) } else if e.tunnels[i].notice_at is .None && !e.tunnels[i].told {
+                e.tunnels[i].notice_at = .Some(now.ns + NOTICE_DELAY)
+            }
+        }
+        .Disconnecting => e.log(name, "Disconnected")
+        _ => {}
+    }
+    if !again { return }
+    if unhealthy {
+        let lately = e.tunnels[i].restarts > 0 && now.ns - e.tunnels[i].restarted_at < RESTART_WINDOW
+        e.tunnels[i].restarts = if lately { e.tunnels[i].restarts + 1 } else { 1 }
+        e.tunnels[i].restarted_at = now.ns
+        e.tunnels[i].attempt = e.tunnels[i].restarts
+    } else { e.tunnels[i].attempt += 1 }
+    e.wait_to_reconnect(i, now)
+}
+
+// Reconnecting
+
+fn Engine.waiting_for(e: Engine) -> Option<str> {
+    if e.asleep { .Some("Waiting for wake-up to reconnect") } else if !e.online { .Some("Waiting for the network to reconnect") } else { .None }
+}
+
+fn Engine.wait_to_reconnect(mut e: Engine, i: u64, now: Now) {
+    let name = e.tunnels[i].server.name.clone()
+    if e.waiting_for() is .Some(what) {
+        e.tunnels[i].phase = .Reconnecting { at: .None }
+        e.log(name, what)
+        return
+    }
+    let n = e.tunnels[i].attempt
+    let delay = DELAYS[std.num.min(n, 6) - 1]
+    e.tunnels[i].phase = .Reconnecting { at: .Some(now.ns + delay * S) }
+    e.log(name, "Reconnecting in ${delay}s (attempt $n)")
+}
+
+fn Engine.reconnect(mut e: Engine, i: u64) {
+    let name = e.tunnels[i].server.name.clone()
+    // The profile may have been edited or deleted.
+    let now_s = e.config.server(e.tunnels[i].server.id)
+    let keep = if now_s is .Some(s) { s.auto_reconnect } else { false }
+    if !keep {
+        e.log(name, "Auto-reconnect stopped")
+        e.forget(i)
+        return
+    }
+    if now_s is .Some(s) { e.tunnels[i].server = s.clone() }
+    if e.waiting_for() is .Some(what) {
+        e.tunnels[i].phase = .Reconnecting { at: .None }
+        e.log(name, what)
+        return
+    }
+    e.log(name, "Reconnecting (attempt ${e.tunnels[i].attempt})...")
+    e.begin(i)
+}
+
+fn Engine.reconnect_waiting(mut e: Engine, why: str) {
+    for id in e.tunnels.filter({ t => t.phase is .Reconnecting { .. } }).map({ t => t.server.id.clone() }) {
+        let .Some(i) = e.find(id) else { continue }
+        e.log(e.tunnels[i].server.name.clone(), why)
+        e.reconnect(i)
+    }
+}
+
+fn Engine.network(mut e: Engine, available: bool, signature: str, now: Now) {
+    let back = available && !e.online
+    // The first news only says where we are.
+    let moved = if e.signature is .Some(old) { old != signature } else { false }
+    e.online = available
+    e.signature = .Some(signature.clone())
+    // Power Nap changes the network too. Everything waits for the real wake-up.
+    if e.asleep { return }
+    if available && (moved || back) { e.look_closely("Network changed", now) }
+    if back { e.reconnect_waiting("Network is back") }
+}
+
+fn Engine.wake(mut e: Engine, now: Now) {
+    e.asleep = false
+    if e.tunnels.is_empty() { return }
+    e.look_closely("Woke up", now)
+    // The sleep itself is not worth a notification.
+    for t in mut e.tunnels { if t.notice_at is .Some(_) { t.notice_at = .Some(now.ns + NOTICE_DELAY) } }
+    e.retry_at = .Some(now.ns + SETTLE)
+}
+
+// Health
+
+/// Probes soon and often for a while. Earlier failures say nothing about the new situation.
+fn Engine.look_closely(mut e: Engine, why: str, now: Now) {
+    if !e.config.health_check { return }
+    for i in 0..e.tunnels.len() {
+        if !(e.tunnels[i].phase is .Connected) || !e.tunnels[i].run.tracker.established || e.tunnels[i].run.unhealthy { continue }
+        e.tunnels[i].run.tracker.failures = 0
+        e.tunnels[i].run.burst_until = now.ns + BURST
+        e.tunnels[i].run.probe_at = .Some(std.num.min(e.tunnels[i].run.probe_at ?? std.u64.MAX, now.ns + SETTLE))
+        e.log(e.tunnels[i].server.name.clone(), "$why: checking the tunnel")
+    }
+}
+
+fn Engine.probe(mut e: Engine, i: u64) {
+    let r = e.tunnels[i].run.clone()
+    e.tunnels[i].run.probing = true
+    // Once a target has answered it's the one to watch. Until then the chosen host, or the far end of
+    // the link and then the gateway's DNS servers, since many gateways ignore ping.
+    let hosts = if r.target is .Some(t) { [t.clone()].to_vec() } else if e.tunnels[i].server.health_check_host is .Some(h) { [h.clone()].to_vec() } else { r.nameservers.clone() }
+    e.out.push(.Probe { conn: r.conn, iface: r.iface, hosts, peer: r.target is .None && e.tunnels[i].server.health_check_host is .None })
+}
+
+fn Engine.probed(mut e: Engine, conn: u64, tried: Vec<str>, by: Option<str>, ms: Option<f64>, now: Now) {
+    let .Some(i) = e.of_conn(conn) else { return }
+    e.tunnels[i].run.probing = false
+    // One cut off by sleep says nothing; waking checks again.
+    if e.asleep || !(e.tunnels[i].phase is .Connected) || e.tunnels[i].run.unhealthy { return }
+    let name = e.tunnels[i].server.name.clone()
+    if tried.is_empty() {
+        e.tunnels[i].run.probe_at = .None
+        e.log(name, "Health check off: nothing to probe. Set a health check host for the server")
+        return
+    }
+    if by is .Some(h) { e.tunnels[i].run.target = .Some(h.clone()) }
+    let target = e.tunnels[i].run.target.clone() ?? std.text.join(tried, ", ")
+    let traffic = e.tunnels[i].run.traffic.rx - e.tunnels[i].run.rx_at_probe >= PROOF_BYTES
+    e.tunnels[i].run.rx_at_probe = e.tunnels[i].run.traffic.rx
+    let known = e.tunnels[i].run.tracker.established
+    let trouble = e.tunnels[i].run.health.is_problem()
+    let burst = now.ns < e.tunnels[i].run.burst_until
+    let verdict = e.tunnels[i].run.tracker.record(ms, traffic)
+    let wait: Option<u64> = match verdict {
+        .Good { ms: n } => {
+            e.tunnels[i].run.health = .Good { ms: n }
+            e.tunnels[i].run.told_unresponsive = false
+            if !known { e.log(name, "Health check: $target answers (${std.text.fmt_f64_fixed(n, 0)} ms)") } else if trouble { e.log(name, "The tunnel responds again") }
+            .Some(if burst { PROBE_BURST } else { PROBE })
+        }
+        .TrafficOnly => {
+            if trouble {
+                e.tunnels[i].run.health = .Unknown
+                e.log(name, "No reply from $target, but traffic arrives: the tunnel works")
+            }
+            .Some(if burst { PROBE_BURST } else { PROBE })
+        }
+        .Waiting => .Some(PROBE_FAILING)
+        .Failing => {
+            e.tunnels[i].run.health = .Failing
+            if !trouble { e.log(name, "No reply from $target through the tunnel") }
+            .Some(if burst { PROBE_BURST } else { PROBE_FAILING })
+        }
+        .Unresponsive => {
+            e.tunnels[i].run.health = .Unresponsive
+            e.unresponsive(i, target, now)
+            if e.tunnels[i].run.unhealthy { .None } else { .Some(PROBE_FAILING) }
+        }
+        .NotMeasurable => {
+            e.tunnels[i].run.health = .Unknown
+            e.log(name, "Health check off: $target does not answer ping through this tunnel. Set a health check host for the server")
+            .None
+        }
+    }
+    e.tunnels[i].run.probe_at = if wait is .Some(w) { .Some(now.ns + w) } else { .None }
+}
+
+/// Restarts a tunnel that passes no traffic, or says so if it may not.
+fn Engine.unresponsive(mut e: Engine, i: u64, target: str, now: Now) {
+    let name = e.tunnels[i].server.name.clone()
+    if e.reconnects(e.tunnels[i].server.id) {
+        e.log(name, "The tunnel stopped responding (no reply from $target): restarting it")
+        // It stays "connected", so its exit counts as a drop and reconnects.
+        e.tunnels[i].run.unhealthy = true
+        e.terminate(i, now)
+        return
+    }
+    if e.tunnels[i].run.told_unresponsive { return }
+    e.tunnels[i].run.told_unresponsive = true
+    e.log(name, "The tunnel stopped responding (no reply from $target). Reconnect it, or turn on automatic reconnect for this server")
+    e.notify("VPN Not Responding", "$name: the tunnel passes no traffic. Reconnect it.")
+}
+
+// Time
+
+/// Does what is due. `counters` reads an interface's received and sent bytes.
+pub fn Engine.tick(mut e: Engine, now: Now, counters: str -> Option<(u32, u32)>) {
+    for id in e.tunnels.map({ t => t.server.id.clone() }) {
+        let .Some(i) = e.find(id) else { continue }
+        let name = e.tunnels[i].server.name.clone()
+        if e.tunnels[i].phase is .Connecting && !e.tunnels[i].run.failed && due(e.tunnels[i].run.give_up_at, now) {
+            e.failed(i, "Connection timeout - server not responding", false, now)
+        }
+        if due(e.tunnels[i].run.stop_at, now) && !e.tunnels[i].run.forced {
+            e.tunnels[i].run.forced = true
+            e.log(name, "${vpn_name()} did not stop within 5s: force-stopping it")
+            e.out.push(.ForceStop { conn: e.tunnels[i].run.conn, pid: e.tunnels[i].run.pid })
+        }
+        if due(e.tunnels[i].run.drop_at, now) {
+            e.log(name, "Disconnected (forced)")
+            e.finish(i, false, now)
+            continue
+        }
+        if due(e.tunnels[i].notice_at, now) && !e.asleep {
+            e.tunnels[i].notice_at = .None
+            e.tunnels[i].told = true
+            e.notify("VPN Disconnected", "$name: still reconnecting…")
+        }
+        if e.tunnels[i].phase is .Reconnecting { at } && due(at, now) { e.reconnect(i) }
+    }
+    if due(e.retry_at, now) {
+        e.retry_at = .None
+        if !e.asleep { e.reconnect_waiting("Woke up: reconnecting now") }
+    }
+    if !e.asleep { e.watch(now, counters) }
+    e.follow_up(now)
+}
+
+/// Samples the traffic and sends the probes that are due.
+fn Engine.watch(mut e: Engine, now: Now, counters: str -> Option<(u32, u32)>) {
+    let sample = now.ns >= e.sample_at
+    if sample { e.sample_at = now.ns + SAMPLE }
+    for i in 0..e.tunnels.len() {
+        if !(e.tunnels[i].phase is .Connected) { continue }
+        let probe = e.config.health_check && !e.tunnels[i].run.probing && due(e.tunnels[i].run.probe_at, now)
+        if !sample && !probe { continue }
+        if e.tunnels[i].run.iface is .Some(n) && counters(n) is .Some(c) { e.tunnels[i].run.traffic.sample(c.0, c.1, now.ns) }
+        if probe { e.probe(i) }
+    }
+}
+
+priv fn soon(at: Option<u64>, n: u64) -> u64 { std.num.min(at ?? std.u64.MAX, n) }
+
+/// When `tick` has something to do next.
+pub fn Engine.wakes_at(e: Engine) -> Option<u64> {
+    let first: u64 = std.u64.MAX
+    for t in e.tunnels {
+        if t.phase is .Connecting && !t.run.failed { first = soon(t.run.give_up_at, first) }
+        if !t.run.forced { first = soon(t.run.stop_at, first) }
+        first = soon(t.run.drop_at, first)
+        if e.asleep { continue }
+        first = soon(t.notice_at, first)
+        if t.phase is .Reconnecting { at } { first = soon(at, first) }
+        if t.phase is .Connected {
+            first = std.num.min(first, e.sample_at)
+            if e.config.health_check && !t.run.probing { first = soon(t.run.probe_at, first) }
+        }
+    }
+    if !e.asleep { first = soon(e.retry_at, first) }
+    if e.quitting { first = std.num.min(first, e.quit_by) }
+    if first == std.u64.MAX { .None } else { .Some(first) }
+}

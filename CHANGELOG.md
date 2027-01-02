@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.0.0
+
+### Before upgrading
+- The macOS build now requires Apple silicon and macOS 15 or later. Intel Macs and older systems should stay on 1.9.0.
+- Upgrading closes active tunnels. Reconnect from the menu after launch. Existing profiles and Keychain credentials use the same storage as 1.9.0.
+
+### Changed
+- Rebuilt the client in Blood. The menu and server editor replace the SwiftUI panel and settings window.
+- Added experimental Linux and Windows source builds. This release distributes the macOS DMG.
+- Introduced FortiBar Mono across the app, tray, website and link previews. The tray shows connection state and health without relying on color.
+
 ## v1.9.0
 
 ### Security

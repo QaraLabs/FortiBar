@@ -1,0 +1,105 @@
+/// Tests against the real kernel, Keychain and shell. None needs root, a tunnel or the app's own data.
+namespace fortibar
+
+
+test "interfaces come with counters and addresses" {
+    provide { Kernel, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Windows) { assert counters_of(if std.os.target() is .MacOs { "lo0" } else { "lo" }) is .Some(_) }
+        assert counters_of("ppp999") is .None
+        if std.os.target() is .MacOs {
+            let lo = index_of("lo0")
+            assert interfaces().addresses.any({ a => a.index == lo && a.ip == "127.0.0.1" })
+        }
+        assert ppp_with("not-an-ip") is .None
+        assert far_end("lo0") is .None
+    }
+}
+
+test "the far end of a link and its address are read from a message" {
+    // ifa_msghdr for interface 9 with IFA 10.0.0.5 and BRD (the far end) 169.254.2.1.
+    let m: Vec<u8> = [52u8, 0, 5, 0x0c, 0xa0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0].to_vec()
+    for ip in [[10u8, 0, 0, 5], [169u8, 254, 2, 1]] {
+        for b in [16u8, 2, 0, 0, ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0] { m.push(b) }
+    }
+    let all = parse_interfaces(m.view_of())
+    assert all.addresses.len() == 1 && all.addresses[0].index == 9
+    assert all.addresses[0].ip == "10.0.0.5" && all.addresses[0].far == "169.254.2.1"
+    // Cut short anywhere, it reads nothing and never traps.
+    for n in 0..52u64 { assert parse_interfaces(m.view_of()[..n]).addresses.is_empty() }
+}
+
+test "loopback answers a ping" {
+    provide { Kernel, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess } {
+        assert ping("127.0.0.1", .Some(if std.os.target() is .MacOs { "lo0" } else { "lo" })) is .Some(_)
+        assert ping("127.0.0.1", .Some("ppp999")) is .None
+        assert ping("-f", .None) is .None
+    }
+}
+
+test "a program that hangs is stopped" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess } {
+        assert run("/bin/sleep", ["30".clone()].to_vec(), 1).code == -2
+        assert run("/bin/sh", ["-c", "echo out; echo err >&2; exit 3"].to_vec().map({ x => x.clone() }), 5).code == 3
+        assert run("/no/such/program", [], 5).code == -1
+    }
+}
+
+test "passwords share one Keychain item" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Keys } {
+        let service = "fortibar-blood-test-${std.sync.next_unique_id()}-${std.perf.now_ns()}"
+        defer remove_all(service)
+        let all: Map<str, str> = Map.new()
+        all.insert("a", "one")
+        // No usable Keychain, as in a locked CI session: nothing to test.
+        if !store_in(service, all, false) { return }
+        all.insert("b", "p\"ä\\ss\n")
+        assert store_in(service, all, true)
+        let found = match load_from(service) { .Found { all: x } => x.clone(), _ => Map.new<str, str>() }
+        assert found.len() == 2 && found.get("a")? == "one" && found.get("b")? == "p\"ä\\ss\n"
+        remove_all(service)
+        assert load_from(service) is .Missing
+    }
+}
+
+fn helper_says(script: str, args: [str], input: str = "") -> Ran needs { std.sys.Process } {
+    let all = ["-c".clone(), script.clone(), "helper".clone()].to_vec()
+    for a in args { all.push(a.clone()) }
+    run("/bin/sh", all, 10, input)
+}
+
+test "the helpers refuse what could run code" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess } {
+        // SudoersManager.helperScript of the Swift app, with its values filled in.
+        assert std.text.to_hex(std.crypto.sha256(std.bytes.of_str(HELPER_SCRIPT)).to_vec()) == "5591bdd7075e08da37e64268937d1b7af00fbf060486b231c6b7c6d2f997ce9f"
+        for script in [HELPER_SCRIPT, LINUX_SCRIPT] {
+            assert helper_says(script, ["version"]).out == "$HELPER_VERSION\n"
+            let base = "host = vpn.example.com\nport = 443\nusername = me\npassword = p@ss = word"
+            for extra in ["pppd-plugin = /tmp/evil.so", "pinentry = /tmp/evil", "user-key = /tmp/k", "#host = x", " host = x", "host=x", "password\t= x"] {
+                let r = helper_says(script, ["connect"], "$base\n$extra")
+                assert r.code == 2 && r.out.contains("unsupported line")
+            }
+            for args in [["connect", "--no-dns"], ["connect", "--pppd-plugin=/tmp/x"], ["stop", "0"], ["stop", "12abc"]] { assert helper_says(script, args, "host = x").code == 2 }
+            for args in [["route", "flush", "10.0.0.0/8", "ppp0"], ["route", "add", "10.0.0.0/8", "en0"], ["route", "add", "10.0.0.0/8\n-ifscope", "ppp0"]] { assert helper_says(script, args).code == 2 }
+        }
+        assert helper_says(if std.os.target() is .Linux { LINUX_SCRIPT } else { HELPER_SCRIPT }, ["stop", "${std.sys.Process.pid()}"]).code == REFUSED
+    }
+}
+
+test "the install script is valid shell and carries the helper and the rule" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess } {
+        let s = install_script("me", "/opt/homebrew/bin/openfortivpn")?
+        assert s.contains("'me ALL = (root) NOPASSWD: ${helper_path()}'") && s.contains("'/opt/homebrew/bin/openfortivpn'")
+        assert s.contains(std.enc.base64_str(std.bytes.of_str(if std.os.target() is .Linux { LINUX_SCRIPT } else { HELPER_SCRIPT }), .Standard))
+        assert run("/bin/sh", ["-n".clone(), "-c".clone(), s].to_vec(), 5).code == 0
+        for user in ["", "a b", "x'; rm", "a\nb"] { assert (try install_script(user, "/x")) is .Err(_) }
+        assert (try install_script("me", "/tmp/a'b")) is .Err(_)
+    }
+}
+
+test "osascript errors" {
+    assert osascript_error("0:123: execution error: visudo failed (1)\n") == "visudo failed"
+}

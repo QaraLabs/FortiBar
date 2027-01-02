@@ -1,0 +1,73 @@
+/// Whether a tunnel still passes traffic, and how much it has passed.
+namespace fortibar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Health { Unknown, Good { ms: f64 }, Failing, Unresponsive }
+
+pub fn Health.is_problem(h: Health) -> bool { h is .Failing | .Unresponsive }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Verdict {
+    Good { ms: f64 }
+    /// Still looking for a first answer.
+    Waiting
+    Failing
+    Unresponsive
+    /// The target never answered: stop probing this connection.
+    NotMeasurable
+    /// No reply, but data arrived through the tunnel, so it works.
+    TrafficOnly
+}
+
+/// Failed probes in a row that make a once-working tunnel unresponsive.
+priv const FAILURES: u64 = 3
+/// Failed probes before the first answer after which the target is given up on.
+priv const ATTEMPTS: u64 = 4
+/// Bytes between two probes that prove a tunnel works, above stray control packets.
+pub const PROOF_BYTES: u64 = 1024
+
+/// Decides from probe results whether a tunnel is alive. It only dies after it answered once: a target
+/// that never answers would otherwise restart a good tunnel in a loop.
+@derive(Copy, std.Eq)
+pub struct Tracker { pub established: bool = false, pub failures: u64 = 0, priv before_first: u64 = 0 }
+
+pub fn Tracker.record(mut t: Tracker, ms: Option<f64>, traffic: bool) -> Verdict {
+    if ms is .Some(n) { t.established = true; t.failures = 0; return .Good { ms: n } }
+    if traffic { t.failures = 0; return .TrafficOnly }
+    if !t.established {
+        t.before_first += 1
+        return if t.before_first >= ATTEMPTS { .NotMeasurable } else { .Waiting }
+    }
+    t.failures += 1
+    if t.failures >= FAILURES { .Unresponsive } else { .Failing }
+}
+
+/// Bytes through an interface since the tunnel came up, and the current rate. The kernel's counters
+/// are 32 bits wide and wrap around, so the differences are summed.
+@derive(Copy, std.Eq)
+pub struct Traffic { pub rx: u64 = 0, pub tx: u64 = 0, pub rx_rate: u64 = 0, pub tx_rate: u64 = 0, priv last: Option<(u32, u32, u64)> = .None }
+
+@overflow(wrap)
+pub fn Traffic.sample(mut t: Traffic, rx: u32, tx: u32, now: u64) {
+    if t.last is .Some(l) {
+        let (old_rx, old_tx, at) = l
+        let down = (rx - old_rx).to_u64()
+        let up = (tx - old_tx).to_u64()
+        t.rx += down
+        t.tx += up
+        let ms = (now - at) / 1_000_000
+        if ms > 0 { t.rx_rate = down * 1000 / ms; t.tx_rate = up * 1000 / ms }
+    }
+    t.last = .Some((rx, tx, now))
+}
+
+/// "1.5 MB".
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes bytes" }
+    let n = bytes.to_f64() / 1024.0
+    for unit in ["KB", "MB", "GB"] {
+        if n < 1024.0 { return "${std.text.fmt_f64_fixed(n, if unit == "KB" { 0 } else { 1 })} $unit" }
+        n = n / 1024.0
+    }
+    "${std.text.fmt_f64_fixed(n, 1)} TB"
+}

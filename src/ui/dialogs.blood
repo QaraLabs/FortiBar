@@ -1,0 +1,90 @@
+/// Small questions. A Mac has the form in form.blood; elsewhere the desktop's own dialogs ask for one
+/// thing at a time: zenity or kdialog on Linux, Windows Forms on Windows.
+namespace fortibar
+
+@derive(std.Json)
+priv struct Question { title: str, text: str, value: str = "", secret: bool = false, cancel: bool = false }
+
+/// Reads a `Question` from stdin, so nothing in it is ever part of a command.
+priv const WINDOWS_PROMPT: str = r#"[Console]::InputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+$q = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+[Windows.Forms.Application]::EnableVisualStyles()
+$f = New-Object Windows.Forms.Form -Property @{ Text = $q.title; ClientSize = '380,112'; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; TopMost = $true }
+$l = New-Object Windows.Forms.Label -Property @{ Text = $q.text; Location = '12,12'; Size = '356,20' }
+$t = New-Object Windows.Forms.TextBox -Property @{ Text = $q.value; Location = '12,36'; Size = '356,24'; UseSystemPasswordChar = $q.secret; AccessibleName = $q.text }
+$o = New-Object Windows.Forms.Button -Property @{ Text = 'OK'; DialogResult = 'OK'; Location = '212,74'; Size = '75,26' }
+$c = New-Object Windows.Forms.Button -Property @{ Text = 'Cancel'; DialogResult = 'Cancel'; Location = '293,74'; Size = '75,26' }
+$f.Controls.AddRange(@($l, $t, $o, $c)); $f.AcceptButton = $o; $f.CancelButton = $c
+if ($f.ShowDialog() -ne 'OK') { exit 1 }
+[Console]::Out.Write($t.Text)"#
+
+priv const WINDOWS_ASK: str = r#"[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
+$q = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName System.Windows.Forms
+$b = if ($q.cancel) { 'OKCancel' } else { 'OK' }
+if ([Windows.Forms.MessageBox]::Show($q.text, $q.title, $b) -ne 'OK') { exit 1 }"#
+
+/// Answers what was typed, or `None` if it was cancelled or there is nothing to ask with.
+pub fn prompt(title: str, text: str, value: str, secret: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let r = if std.os.target() is .Windows {
+        run("powershell", ["-NoProfile", "-STA", "-Command", WINDOWS_PROMPT].to_vec().map({ x => x.clone() }), 3600, std.json.encode(Question { title: title.clone(), text: text.clone(), value: value.clone(), secret }))
+    } else if std.sys.Fs.exists("/usr/bin/kdialog") ?? false {
+        let args = ["--title".clone(), title.clone(), (if secret { "--password" } else { "--inputbox" }).clone(), text.clone()].to_vec()
+        if !secret { args.push(value.clone()) }
+        run("kdialog", args, 3600)
+    } else {
+        // Its texts are markup.
+        let args = ["--entry".clone(), "--title".clone(), title.clone(), "--text".clone(), plain_markup(text), "--entry-text".clone(), value.clone()].to_vec()
+        if secret { args.push("--hide-text") }
+        run("zenity", args, 3600)
+    }
+    if r.code != 0 { return .None }
+    .Some(if r.out.ends_with("\n") { r.out[..r.out.len() - 1].clone() } else { r.out.clone() })
+}
+
+priv fn plain_markup(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// Shows a message with one or two buttons, and answers whether the first was clicked.
+pub fn confirm(title: str, text: str, buttons: [str]) -> bool needs { AppKit, std.sys.Process, std.sys.Fs } {
+    let two = buttons.len() > 1
+    match std.os.target() {
+        .MacOs => ask(title, text, buttons) == 0
+        .Windows => run("powershell", ["-NoProfile", "-STA", "-Command", WINDOWS_ASK].to_vec().map({ x => x.clone() }), 3600, std.json.encode(Question { title: title.clone(), text: text.clone(), cancel: two })).code == 0
+        _ => {
+            if std.sys.Fs.exists("/usr/bin/kdialog") ?? false {
+                return run("kdialog", ["--title".clone(), title.clone(), (if two { "--warningcontinuecancel" } else { "--msgbox" }).clone(), text.clone()].to_vec(), 3600).code == 0
+            }
+            let args = [(if two { "--question" } else { "--info" }).clone(), "--no-markup".clone(), "--title".clone(), title.clone(), "--text".clone(), text.clone(), "--ok-label".clone(), buttons[0].clone()].to_vec()
+            if two { args.push("--cancel-label"); args.push(buttons[1].clone()) }
+            run("zenity", args, 3600).code == 0
+        }
+    }
+}
+
+/// Whether the desktop has something to ask with.
+pub fn can_ask() -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return true }
+    (std.sys.Fs.exists("/usr/bin/zenity") ?? false) || (std.sys.Fs.exists("/usr/bin/kdialog") ?? false)
+}
+
+/// Asks for a server's basics one by one. What is wrong is said in the next question, until it's sound
+/// or given up. The rest is in its menu.
+pub fn ask_server(old: Server, is_new: bool, has_password: bool, problem: Server -> Option<str>) -> Answer needs { AppKit, std.sys.Process, std.sys.Fs } {
+    let title = if is_new { "Add Server" } else { "Edit ${old.name}" }
+    let s = old.clone()
+    while true {
+        let .Some(name) = prompt(title, "Name", s.name, false) else { return .Cancel }
+        let .Some(host) = prompt(title, "Gateway, with its port if it isn't 443", if s.host.is_empty() { "" } else if s.port == 443 { s.host } else { "${s.host}:${s.port}" }, false) else { return .Cancel }
+        let .Some(user) = prompt(title, "Username", s.username, false) else { return .Cancel }
+        let parts = host.trim().split(":")
+        s.name = name.trim()
+        s.host = parts[0].clone()
+        s.port = if parts.len() == 1 { 443 } else if parts.len() == 2 { std.num.parse_i64(parts[1]) ?? -1 } else { -1 }
+        s.username = user.trim()
+        if problem(s) is .Some(why) { if confirm(title, why, ["Try Again", "Cancel"]) { continue }; return .Cancel }
+        let .Some(password) = prompt(title, if has_password { "Password (leave empty to keep the saved one)" } else { "Password" }, "", true) else { return .Cancel }
+        return .Save { server: s, password }
+    }
+    .Cancel
+}

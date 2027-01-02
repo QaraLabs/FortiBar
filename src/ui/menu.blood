@@ -1,0 +1,144 @@
+/// The menu: what it shows for a `View`, and what its rows ask for.
+namespace fortibar
+
+@derive(std.Eq, std.Show)
+pub enum Action {
+    Connect { id: str }
+    Disconnect { id: str }
+    /// Opens the form, empty or for a server.
+    Add
+    Edit { id: str }
+    AllowMultiple { on: bool }
+    HealthCheck { on: bool }
+    /// What the form does on a Mac, as rows of a server's own menu.
+    Flip { id: str, what: Switch }
+    Change { id: str, what: Detail }
+    Remove { id: str }
+    SetUpPermission
+    RemovePermission
+    LinkCommand
+    OpenLog
+    ClearStats
+    Quit
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Switch { NoRoutes, AtLaunch, Reconnect }
+@derive(Copy, std.Eq, std.Show)
+pub enum Detail { Routes, HealthHost, Certificate }
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// "since 14:02", with the day if it wasn't today. A time rather than a duration, because an open menu
+/// doesn't change.
+pub fn since_text(at: i64, now: i64, offset: i64) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, offset)
+    let today = (at + offset) / 86400 == (now + offset) / 86400
+    "since ${std.time.format_civil(t, if today { "%H:%M" } else { "%d %b %H:%M" })}"
+}
+
+priv fn Card.status(c: Card, now: i64, offset: i64) -> str {
+    match c.phase {
+        "connected" => {
+            let s = if c.since is .Some(at) { since_text(at, now, offset) } else { "stopping" }
+            let h = match c.health { .Good { ms } => " · ${std.text.fmt_f64_fixed(ms, 0)} ms", .Failing => " · no reply", .Unresponsive => " · not responding", .Unknown => "" }
+            "connected $s$h"
+        }
+        "reconnecting" => if c.waits { "waiting for the network" } else { "reconnecting…" }
+        other => "$other…"
+    }
+}
+
+/// A server's settings where there is no form for them.
+pub fn server_menu(mut bar: menubar.Bar, s: Server, mut did: Vec<Action>) {
+    let id = s.id.clone()
+    bar.menu(s.name, id: "edit $id") { mut bar =>
+        if bar.item("Edit…") { did.push(.Edit { id: id.clone() }) }
+        if bar.item("Static Routes…") { did.push(.Change { id: id.clone(), what: .Routes }) }
+        if bar.item("Health Check Host…") { did.push(.Change { id: id.clone(), what: .HealthHost }) }
+        if bar.item("Certificate…") { did.push(.Change { id: id.clone(), what: .Certificate }) }
+        bar.separator()
+        if bar.item("Don't Change Routes or DNS", ticked: s.no_routes_dns) { did.push(.Flip { id: id.clone(), what: .NoRoutes }) }
+        if bar.item("Connect at Launch", ticked: s.auto_connect) { did.push(.Flip { id: id.clone(), what: .AtLaunch }) }
+        if bar.item("Reconnect Automatically", ticked: s.auto_reconnect) { did.push(.Flip { id: id.clone(), what: .Reconnect }) }
+        bar.separator()
+        if bar.item("Remove…") { did.push(.Remove { id: id.clone() }) }
+    }
+}
+
+pub fn draw(mut bar: menubar.Bar, v: View, now: i64, offset: i64, mut did: Vec<Action>) {
+    let up = v.cards.filter({ c => c.phase == "connected" }).len()
+    let busy = v.cards.len() > up
+    let troubled = v.cards.any({ c => c.health.is_problem() })
+    bar.shape(icon(if troubled { Node.Warning } else if up > 0 { Node.Filled } else if busy { Node.Half } else { Node.Open }), color: .Auto)
+    if up > 1 { bar.title("$up") }
+
+    if v.cards.is_empty() { bar.note("Not connected") }
+    for c in v.cards {
+        bar.note("${c.name}: ${c.status(now, offset)}")
+        let facts: Vec<str> = []
+        if c.ip is .Some(ip) { facts.push(ip.clone()) }
+        if c.iface is .Some(n) { facts.push(n.clone()) }
+        if c.rx + c.tx > 0 { facts.push("↓ ${size_text(c.rx)}  ↑ ${size_text(c.tx)}") }
+        if !facts.is_empty() { bar.note(std.text.join(facts, " · ")) }
+        if !c.routes.is_empty() { bar.note("Routes: ${std.text.join(c.routes, ", ")}") }
+        let label = match c.phase { "connected" => "Disconnect", "disconnecting" => "Disconnecting", "reconnecting" => "Stop Reconnecting", _ => "Cancel" }
+        // ⌘D only with one tunnel, so it's clear which.
+        let key = if v.cards.len() == 1 { "d" } else { "" }
+        if bar.item("$label ${c.name}", id: "stop ${c.id}", icon: "xmark.circle", enabled: c.phase != "disconnecting", key: key) { did.push(.Disconnect { id: c.id.clone() }) }
+    }
+    bar.separator()
+
+    if !v.permission.is_usable() && !(v.permission is .Unknown) {
+        let text = match v.permission {
+            .Outdated => "Update Permission…"
+            .NoBinary => match std.os.target() { .MacOs => "openfortivpn Not Found: brew install openfortivpn", .Windows => "OpenConnect Not Found: install it from openconnect.net", _ => "openfortivpn Not Found: install it with your package manager" }
+            _ => if std.os.target() is .Windows { "Restart as Administrator…" } else { "Set Up Permission…" }
+        }
+        if bar.item(text, id: "permission", icon: "exclamationmark.triangle", enabled: !(v.permission is .NoBinary)) { did.push(.SetUpPermission) }
+        bar.separator()
+    }
+
+    for s in v.config.servers {
+        if v.cards.any({ c => c.id == s.id }) { continue }
+        if v.with_password.contains(s.id) {
+            if bar.item("Connect ${s.name}", id: "start ${s.id}", icon: s.icon_name()) { did.push(.Connect { id: s.id.clone() }) }
+        } else if bar.item("${s.name}: Add Password…", id: "start ${s.id}", icon: s.icon_name()) { did.push(.Edit { id: s.id.clone() }) }
+    }
+    if bar.item("Add Server…", icon: "plus") { did.push(.Add) }
+    bar.separator()
+
+    bar.menu("Settings", icon: "gearshape") { mut bar =>
+        for s in v.config.servers {
+            if std.os.target() is .MacOs {
+                if bar.item("Edit ${s.name}…", id: "edit ${s.id}", icon: s.icon_name()) { did.push(.Edit { id: s.id.clone() }) }
+            } else { server_menu(mut bar, s, mut did) }
+        }
+        if !v.config.servers.is_empty() { bar.separator() }
+        if bar.item("Allow Multiple Connections", ticked: v.config.allow_multiple_connections) { did.push(.AllowMultiple { on: !v.config.allow_multiple_connections }) }
+        if bar.item("Check Tunnel Health", ticked: v.config.health_check) { did.push(.HealthCheck { on: !v.config.health_check }) }
+        bar.login("Launch at Login")
+        bar.separator()
+        if v.permission.is_usable() {
+            bar.note(if v.permission is .Changed { "Permission set up, for another openfortivpn" } else { "Permission set up" })
+            if !(std.os.target() is .Windows) {
+                if bar.item("Update Permission…") { did.push(.SetUpPermission) }
+                if bar.item("Remove Permission…") { did.push(.RemovePermission) }
+            }
+        }
+        if !(std.os.target() is .Windows) && bar.item("Install fortibar Command") { did.push(.LinkCommand) }
+    }
+    bar.menu("Statistics", icon: "chart.bar") { mut bar =>
+        if v.stats.is_empty() { bar.note("No connections in the last 7 days") }
+        for s in v.stats {
+            bar.note("${s.name}: ${duration_text(s.seconds)}")
+            bar.note("${plural(s.interruptions, "interruption")} · ↓ ${size_text(s.rx)}  ↑ ${size_text(s.tx)}")
+        }
+        if !v.stats.is_empty() { bar.separator(); if bar.item("Clear History") { did.push(.ClearStats) } }
+    }
+    if bar.item("Show Log", icon: "doc.text") { did.push(.OpenLog) }
+    bar.separator()
+    // Not `bar.quit`, which ends the app at once: the tunnels come down first.
+    if bar.item("Quit FortiBar", key: "q") { did.push(.Quit) }
+    for n in v.notes { bar.notify(n.title, n.text) }
+}

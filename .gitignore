@@ -1,26 +1,22 @@
-# Build
+# Build artifacts
+.blood/
 build/
-DerivedData/
+dmg_contents/
 *.dmg
-
-# Xcode
-*.xcuserdata
-*.xcworkspace
-xcuserdata/
-*.pbxuser
-*.mode1v3
-*.mode2v3
-*.perspectivev3
-*.xccheckout
-*.moved-aside
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.profraw
+/fortibar
 
 # macOS
 .DS_Store
 **/.DS_Store
 
-# Config file
+# Local config & signing backups (never commit)
 config.json
-*.profraw
-
-# Signing certificate backups (never commit)
 .signing/

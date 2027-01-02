@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FortiBar
+Comment=Manage FortiVPN tunnels
+Exec=fortibar
+Icon=fortibar
+Categories=Network;
+Terminal=false

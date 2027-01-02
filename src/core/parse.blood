@@ -1,0 +1,280 @@
+/// What openfortivpn and pppd say, and on Windows openconnect, read line by line.
+namespace fortibar
+
+/// What follows `mark` in `line`.
+priv fn after(line: str, mark: str) -> Option<str> {
+    let .Ok(at) = try line.find(mark) else { return .None }
+    .Some(line[at + mark.len()..].clone())
+}
+
+/// The start of `s` whose bytes all pass.
+priv fn leading(s: str, ok: u8 -> bool) -> str {
+    let n: u64 = 0
+    while n < s.len() && ok(s.byte(n)) { n += 1 }
+    s[..n].clone()
+}
+
+/// Whether the gateway's certificate is unknown. Its digest comes on a later line.
+pub fn wants_certificate(line: str) -> bool {
+    line.contains("certificate digest is not in the local whitelist") || line.contains("Certificate from VPN server") && line.contains("failed verification")
+}
+
+pub fn is_up(line: str) -> bool { line.contains("Tunnel is up and running") || line.starts_with("Configured as ") || line.starts_with("Connected as ") }
+
+/// The digest in "--trusted-cert <sha256>", or openconnect's "--servercert pin-sha256:<base64>".
+pub fn certificate_digest(line: str) -> Option<str> {
+    if after(line, "--servercert ") is .Some(rest) {
+        let pin = leading(rest, { b => b > ' ' })
+        return if is_pin(pin) { .Some(pin) } else { .None }
+    }
+    let .Some(rest) = after(line, "--trusted-cert") else { return .None }
+    let hex = leading(rest.trim_start(), { b => std.text.is_ascii_alnum(b) })
+    if is_sha256(hex) { .Some(std.text.ascii_lower_str(hex)) } else { .None }
+}
+
+/// The tunnel's address in "Got addresses: [10.0.0.5], ns [...]" or "Configured as 10.0.0.5, with SSL connected".
+pub fn assigned_address(line: str) -> Option<str> {
+    if line.starts_with("Configured as ") || line.starts_with("Connected as ") {
+        let ip = leading(line[line.find(" as ") ?? 0..][4..], { b => b != ',' && b != ' ' })
+        return if is_cidr("$ip/32") { .Some(ip) } else { .None }
+    }
+    let .Some(rest) = after(line, "Got addresses: [") else { return .None }
+    let ip = leading(rest, { b => b != ']' && b != ',' }).trim()
+    if ip.is_empty() { .None } else { .Some(ip) }
+}
+
+/// The DNS servers in the same line, without unset ones.
+pub fn assigned_nameservers(line: str) -> Vec<str> {
+    let .Some(rest) = after(line, "ns [") else { return [] }
+    leading(rest, { b => b != ']' }).split(",").map({ s => s.trim() }).filter({ s => s != "0.0.0.0" && is_host(s) })
+}
+
+/// "ppp0" in pppd's "Using interface ppp0", or the name in openconnect's "Using Wintun device 'name', index 7".
+pub fn interface_name(line: str) -> Option<str> {
+    if after(line, "Using Wintun device '") is .Some(rest) {
+        let n = leading(rest, { b => b != '\'' })
+        return if n.is_empty() { .None } else { .Some(n) }
+    }
+    let .Some(rest) = after(line, "Using interface ppp") else { return .None }
+    let n = leading(rest, { b => std.text.is_ascii_digit(b) })
+    if n.is_empty() { .None } else { .Some("ppp$n") }
+}
+
+/// Zero-allocation blank-line check (ASCII whitespace). Fast-paths printable first byte.
+@overflow(wrap)
+pub fn is_blank_bytes(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 0 { return true }
+    let first = b[0]
+    if first > ' ' { return false }
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Fused single-pass 16-byte SIMD scan: counts `'\n'` bytes AND checks whether any 1- or 2-byte
+/// trigger needed by `Engine.output` appears in `raw`. Returns `(might_matter, newline_count)`.
+@overflow(wrap)
+pub fn scan_chunk_simd(raw: [u8], check_connect: bool, needs_cert: bool, awaiting_digest: bool) -> (bool, u64) {
+    let n = raw.len()
+    if n == 0 { return (false, 0) }
+    if check_connect { return (true, count_newlines_simd(raw)) }
+    let v_nl = std.simd.u8x16.splat('\n')
+    let v_br = std.simd.u8x16.splat('[')
+    let v_U = std.simd.u8x16.splat('U')
+    let v_s = std.simd.u8x16.splat('s')
+    let v_C = std.simd.u8x16.splat('C')
+    let v_o = std.simd.u8x16.splat('o')
+    let v_u = std.simd.u8x16.splat('u')
+    let v_w = std.simd.u8x16.splat('w')
+    let v_e = std.simd.u8x16.splat('e')
+    let v_c = std.simd.u8x16.splat('c')
+    let v_dash = std.simd.u8x16.splat('-')
+    let v_zero = std.simd.u8x16.splat(0)
+
+    let acc = v_zero
+    let rounds: u64 = 0
+    let total_nl: u64 = 0
+    let i: u64 = 0
+    while i + 17 <= n {
+        let v = std.simd.u8x16.load_slice(raw, i)
+        let nx = std.simd.u8x16.load_slice(raw, i + 1)
+        let hit = (v == v_br)
+            | ((v == v_U) & (nx == v_s))
+            | ((v == v_C) & (nx == v_o))
+            | ((v == v_s) & (nx == v_u))
+            | ((v == v_w) & ((nx == v_o) | (nx == v_e)))
+        if needs_cert { hit = hit | (((v == v_c) | (v == v_C)) & (nx == v_e)) }
+        if awaiting_digest { hit = hit | ((v == v_dash) & (nx == v_dash)) }
+        if std.simd.boolx16.any(hit) { return (true, 0) }
+        acc = std.simd.u8x16.wrapping_add(acc, std.simd.boolx16.select_u8(v == v_nl, 1, 0))
+        rounds += 1
+        // 16 lanes * 15 rounds <= 240 < 255 so u8 reduce_add never wraps.
+        if rounds == 15 {
+            total_nl += std.simd.u8x16.reduce_add(acc).to_u64()
+            acc = v_zero
+            rounds = 0
+        }
+        i += 16
+    }
+    if rounds > 0 { total_nl += std.simd.u8x16.reduce_add(acc).to_u64() }
+    while i < n {
+        let c = raw[i]
+        if c == '\n' { total_nl += 1 }
+        if c == '[' { return (true, 0) }
+        if i + 1 < n {
+            let nx = raw[i + 1]
+            if c == 'U' && nx == 's' { return (true, 0) }
+            if c == 'C' && nx == 'o' { return (true, 0) }
+            if c == 's' && nx == 'u' { return (true, 0) }
+            if c == 'w' && (nx == 'o' || nx == 'e') { return (true, 0) }
+            if needs_cert && (c == 'c' || c == 'C') && nx == 'e' { return (true, 0) }
+            if awaiting_digest && c == '-' && nx == '-' { return (true, 0) }
+        }
+        i += 1
+    }
+    (false, total_nl)
+}
+
+/// Counts `'\n'` bytes in `raw` using 16-byte SIMD.
+@overflow(wrap)
+pub fn count_newlines_simd(raw: [u8]) -> u64 {
+    let n = raw.len()
+    let v_nl = std.simd.u8x16.splat('\n')
+    let v_zero = std.simd.u8x16.splat(0)
+    let acc = v_zero
+    let rounds: u64 = 0
+    let total: u64 = 0
+    let i: u64 = 0
+    while i + 16 <= n {
+        acc = std.simd.u8x16.wrapping_add(acc, std.simd.boolx16.select_u8(std.simd.u8x16.load_slice(raw, i) == v_nl, 1, 0))
+        rounds += 1
+        if rounds == 15 {
+            total += std.simd.u8x16.reduce_add(acc).to_u64()
+            acc = v_zero
+            rounds = 0
+        }
+        i += 16
+    }
+    if rounds > 0 { total += std.simd.u8x16.reduce_add(acc).to_u64() }
+    while i < n {
+        if raw[i] == '\n' { total += 1 }
+        i += 1
+    }
+    total
+}
+
+/// Fast zero-allocation prefilter for `Engine.output`. Returns `false` only when `b` cannot
+/// possibly match `needs_password`, `wants_certificate`, `certificate_digest`, `assigned_address`,
+/// `interface_name`, `is_up`, or `failure_reason`.
+@overflow(wrap)
+pub fn line_might_matter(b: [u8], check_connect: bool, needs_cert: bool, awaiting_digest: bool) -> bool {
+    if check_connect { return true }
+    let n = b.len()
+    if n == 0 { return false }
+    // "Configured as " / "Connected as "
+    if b[0] == 'C' && n >= 13 && b[1] == 'o' && b[2] == 'n' { return true }
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        // "Got addresses: ["
+        if c == '[' && i >= 15 && b[i - 15] == 'G' { return true }
+        // "Using interface ppp" / "Using Wintun device '"
+        if c == 'U' && i + 6 <= n && b[i + 1] == 's' && b[i + 5] == ' ' { return true }
+        // "a password is required" / "is not allowed to execute"
+        if c == 'w' && i >= 4 && (b[i - 4] == 'p' || b[i - 4] == 'a') { return true }
+        // "may not run sudo"
+        if c == 's' && i + 4 <= n && b[i + 1] == 'u' && b[i + 2] == 'd' && b[i + 3] == 'o' { return true }
+        // "certificate digest..." / "Certificate from VPN server"
+        if needs_cert && (c == 'c' || c == 'C') && i + 4 <= n && b[i + 1] == 'e' && b[i + 2] == 'r' && b[i + 3] == 't' { return true }
+        // "--trusted-cert" / "--servercert "
+        if awaiting_digest && c == '-' && i + 1 < n && b[i + 1] == '-' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Case-insensitive ASCII substring search without allocating a lowercased copy.
+@overflow(wrap)
+priv fn contains_ci(hay: [u8], needle: [u8]) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    let first = needle[0]
+    let limit = hn - nn
+    let i: u64 = 0
+    while i <= limit {
+        let c = hay[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc == first {
+            let j: u64 = 1
+            while j < nn {
+                let hc = hay[i + j]
+                let lhc = if hc >= 'A' && hc <= 'Z' { hc + 32 } else { hc }
+                if lhc != needle[j] { break }
+                j += 1
+            }
+            if j == nn { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Why the line means that the connection failed, or `None`.
+pub fn failure_reason(line: str, s: Server) -> Option<str> {
+    let b: [u8] = line
+    if contains_ci(b, "could not resolve host") || contains_ci(b, "cannot resolve host") || contains_ci(b, "getaddrinfo failed") {
+        return .Some("Cannot resolve host: ${s.host}")
+    }
+    if contains_ci(b, "connection timed out") { return .Some("Connection timed out") }
+    if contains_ci(b, "connection refused") { return .Some("Connection refused by server") }
+    if contains_ci(b, "authentication failed") || contains_ci(b, "login failed") || contains_ci(b, "could not authenticate") || contains_ci(b, "failed to complete authentication") || contains_ci(b, "permission denied") && !contains_ci(b, "sudo") {
+        return .Some("Authentication failed - check username/password")
+    }
+    if contains_ci(b, "certificate") && contains_ci(b, "error") {
+        return .Some(if s.cert().is_empty() { "Certificate error - the gateway certificate could not be verified" } else {
+            "Certificate error - the gateway certificate no longer matches the pinned one. Clear the certificate in the server settings to trust the new one"
+        })
+    }
+    if contains_ci(b, "gateway") && contains_ci(b, "error") { return .Some("Gateway error: $line") }
+    .None
+}
+
+/// A failure that trying again can't fix, and could lock the account.
+pub fn is_fatal(reason: str) -> bool { reason.starts_with("Authentication failed") || reason.starts_with("Certificate error") }
+
+/// Whether sudo refused because the helper's rule is missing.
+pub fn needs_password(out: str) -> bool {
+    out.contains("a password is required") || out.contains("may not run sudo") || out.contains("is not allowed to execute")
+}
+
+/// One pid per line, as pgrep prints them.
+pub fn parse_pids(out: str) -> Vec<u64> {
+    let pids: Vec<u64> = []
+    for l in out.lines() {
+        let t = l.trim()
+        if t.is_empty() || !std.bytes.of_str(t).all({ b => std.text.is_ascii_digit(b) }) { continue }
+        let n = std.num.parse_u64(t) ?? 0
+        if n > 0 && n <= 2147483647 { pids.push(n) }
+    }
+    pids
+}
+
+/// The milliseconds in "… time=12.345 ms". Windows says "time=12ms TTL=64" or "time<1ms", in its own
+/// language, so there the number before "ms TTL" counts.
+pub fn ping_latency(out: str) -> Option<f64> {
+    let number: Option<str> = if after(out, "time=") is .Some(rest) { .Some(leading(rest, { b => std.text.is_ascii_digit(b) || b == '.' })) } else if (try out.find("ms TTL=")) is .Ok(end) {
+        let start = end
+        while start > 0 && std.text.is_ascii_digit(out.byte(start - 1)) { start -= 1 }
+        .Some(out[start..end].clone())
+    } else { .None }
+    let .Some(text) = number else { return .None }
+    let n: Option<f64> = try std.num.parse_f64(text)
+    n
+}

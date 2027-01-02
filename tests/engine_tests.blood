@@ -1,0 +1,314 @@
+namespace fortibar
+
+/// An engine with a clock to push, and what it did since last time.
+struct Rig { e: Engine, now: u64 = 1_000_000_000_000 }
+
+fn rig(reconnect: bool, many: bool = false) -> Rig {
+    let a = sample_server("a")
+    a.name = "A"
+    a.auto_reconnect = reconnect
+    let b = sample_server("b")
+    b.name = "B"
+    Rig { e: Engine { config: Config { servers: [a, b].to_vec(), allow_multiple_connections: many } } }
+}
+
+fn Rig.at(r: Rig) -> Now { Now { ns: r.now, wall: (r.now / 1_000_000_000).to_i64() } }
+fn Rig.on(mut r: Rig, move ev: Event) { let t = r.at(); r.e.on(move ev, t) }
+/// Time passes, one second at a time, with `rx` more bytes each second.
+fn Rig.pass(mut r: Rig, seconds: u64) {
+    for _ in 0..seconds {
+        r.now += 1_000_000_000
+        let t = r.at()
+        r.e.tick(t, { _ => .None })
+    }
+}
+fn Rig.conn(r: Rig) -> u64 { r.e.tunnels[0].run.conn }
+fn Rig.say(mut r: Rig, text: str) { let conn = r.conn(); r.on(.Output { conn, text: text.clone() }) }
+
+/// Every effect since the last call, as short text.
+fn Rig.did(mut r: Rig) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in std.mem.take(mut r.e.out) {
+        match f {
+            .Prepare { id, .. } => out.push("prepare $id")
+            .Launch { .. } => out.push("launch")
+            .Terminate { pid } => out.push("term $pid")
+            .ForceStop { pid, .. } => out.push("force $pid")
+            .AddRoutes { routes, .. } => out.push("routes ${std.text.join(routes, ",")}")
+            .RemoveRoutes { routes, .. } => out.push("unroute ${std.text.join(routes, ",")}")
+            .Probe { hosts, .. } => out.push("probe ${std.text.join(hosts, ",")}")
+            .Notify { title, .. } => out.push("notify $title")
+            .Pin { .. } => out.push("pin")
+            .Record { session } => out.push("record ${std.json.encode(session.by)}")
+            .PermissionChanged => out.push("permission")
+            .Log { .. } | .LogChunk { .. } => {}
+        }
+    }
+    out
+}
+
+fn Rig.launch(mut r: Rig, pid: u64) {
+    let conn = r.conn()
+    r.on(.Prepared { conn, password: "secret", problem: "" })
+    r.on(.Started { conn, pid })
+}
+
+fn up(reconnect: bool) -> Rig {
+    let r = rig(reconnect)
+    r.on(.Connect { id: "a" })
+    r.launch(7)
+    r.say("INFO:   Got addresses: [10.0.0.5], ns [10.0.0.1, 0.0.0.0]\nUsing interface ppp0\nINFO:   Tunnel is up and running.\n")
+    let _ = r.did()
+    r
+}
+
+/// Answers the probe that is under way.
+fn Rig.probed(mut r: Rig, ms: Option<f64>) {
+    let conn = r.conn()
+    r.on(.Probed { conn, tried: ["10.0.0.1".clone()].to_vec(), by: if ms is .Some(_) { .Some("10.0.0.1") } else { .None }, ms })
+}
+
+fn same(a: Vec<str>, b: str) -> bool { std.text.join(a, "; ") == b }
+
+test "connect, then disconnect" {
+    let r = rig(false)
+    r.on(.Connect { id: "a" })
+    assert same(r.did(), "prepare a")
+    r.launch(7)
+    assert same(r.did(), "launch")
+    r.say("Using interface ppp0\nINFO:   Tunnel is up and running.")
+    assert same(r.did(), "notify VPN Connected")
+    assert r.e.tunnels[0].phase is .Connected
+    r.pass(1)
+    r.on(.Disconnect { id: "a" })
+    assert same(r.did(), "term 7")
+    r.on(.Exited { conn: 1, code: 0 })
+    assert same(r.did(), "record \"user\"")
+    assert r.e.tunnels.is_empty()
+}
+
+test "cancelling before the process starts leaves nothing behind" {
+    let r = rig(false)
+    r.on(.Connect { id: "a" })
+    r.on(.Disconnect { id: "a" })
+    r.on(.Prepared { conn: 1, password: "secret", problem: "" })
+    assert same(r.did(), "prepare a")
+    // Between the launch and its pid, the stop waits for the pid.
+    r.on(.Connect { id: "a" })
+    r.on(.Prepared { conn: 2, password: "secret", problem: "" })
+    r.on(.Disconnect { id: "a" })
+    assert same(r.did(), "prepare a; launch")
+    r.on(.Started { conn: 2, pid: 9 })
+    assert same(r.did(), "term 9")
+}
+
+test "a line break never reaches the config that root reads" {
+    let r = rig(false)
+    r.on(.Connect { id: "a" })
+    r.on(.Prepared { conn: 1, password: "x\npppd-plugin = /tmp/evil", problem: "" })
+    assert same(r.did(), "prepare a; notify Connection Failed")
+    assert r.e.tunnels.is_empty() && r.e.errors.contains("a")
+}
+
+test "the first certificate is pinned and the attempt repeated" {
+    let r = rig(false)
+    r.on(.Connect { id: "a" })
+    r.launch(7)
+    r.say("ERROR:  Gateway certificate validation failed, and the certificate digest is not in the local whitelist.\nERROR:      --trusted-cert $DIGEST\nERROR:  certificate error")
+    assert same(r.did(), "prepare a; launch; pin; term 7")
+    r.on(.Exited { conn: 1, code: 1 })
+    assert same(r.did(), "prepare a")
+    assert r.e.config.servers[0].cert() == DIGEST
+    // The pinned certificate changing is an error, and never retried.
+    r.launch(8)
+    r.say("ERROR:  certificate digest is not in the local whitelist\nERROR:  Gateway certificate validation failed: error")
+    assert same(r.did(), "launch; notify Connection Failed; term 8")
+}
+
+test "a wrong password stops the retries" {
+    let r = up(true)
+    r.on(.Exited { conn: 1, code: 1 })
+    r.pass(2)
+    r.launch(8)
+    let _ = r.did()
+    r.say("ERROR:  Could not authenticate to gateway. Please check the password, client certificate, etc.")
+    assert same(r.did(), "notify Connection Failed; term 8")
+    r.on(.Exited { conn: 2, code: 1 })
+    assert r.e.tunnels.is_empty()
+}
+
+test "a drop is retried after growing delays, quietly for two minutes" {
+    let r = up(true)
+    r.on(.Exited { conn: 1, code: 1 })
+    assert same(r.did(), "record \"dropped\"")
+    for delay in DELAYS {
+        r.pass(delay - 1)
+        assert same(r.did().filter({ x => x == "prepare a" }), "")
+        r.pass(1)
+        assert r.did().contains("prepare a")
+        r.launch(8)
+        let conn = r.conn()
+        r.on(.Exited { conn, code: 1 })
+        let _ = r.did()
+    }
+    // 127 seconds have passed: the drop was announced, so coming back is too.
+    assert r.e.tunnels[0].told
+    r.pass(60)
+    r.launch(9)
+    let _ = r.did()
+    r.say("Using interface ppp0\nTunnel is up and running")
+    assert same(r.did(), "notify VPN Reconnected")
+    assert r.e.tunnels[0].attempt == 0
+}
+
+test "a quick reconnect says nothing" {
+    let r = up(true)
+    r.pass(3)
+    r.on(.Exited { conn: 1, code: 1 })
+    r.pass(2)
+    r.launch(8)
+    r.say("Tunnel is up and running")
+    assert same(r.did().filter({ x => x.starts_with("notify") }), "")
+}
+
+test "without auto-reconnect a drop is announced" {
+    let r = up(false)
+    r.pass(1)
+    r.on(.Exited { conn: 1, code: 1 })
+    assert same(r.did(), "record \"dropped\"; notify VPN Disconnected")
+    assert r.e.tunnels.is_empty()
+}
+
+test "one connection at a time switches servers" {
+    let r = up(false)
+    r.on(.Connect { id: "b" })
+    assert same(r.did(), "term 7")
+    r.on(.Exited { conn: 1, code: 0 })
+    assert r.did().contains("prepare b")
+    assert r.e.tunnels.len() == 1 && r.e.tunnels[0].server.id == "b"
+}
+
+test "several at once when allowed" {
+    let r = rig(false, true)
+    r.on(.Connect { id: "a" })
+    r.on(.Connect { id: "b" })
+    assert same(r.did(), "prepare a; prepare b")
+}
+
+test "a process that ignores the stop is killed, then forgotten" {
+    let r = up(false)
+    r.on(.Disconnect { id: "a" })
+    r.pass(4)
+    assert same(r.did(), "term 7")
+    r.pass(1)
+    assert same(r.did(), "force 7")
+    r.on(.ForceStopped { conn: 1, lines: [] })
+    r.pass(2)
+    assert r.e.tunnels.len() == 1
+    r.pass(1)
+    assert r.e.tunnels.is_empty()
+}
+
+test "a gateway that never answers times out" {
+    let r = rig(false)
+    r.on(.Connect { id: "a" })
+    r.launch(7)
+    r.pass(30)
+    assert same(r.did(), "prepare a; launch; notify Connection Failed; term 7")
+}
+
+test "a dead tunnel is restarted after three missed probes" {
+    let r = up(true)
+    r.pass(5)
+    assert same(r.did(), "probe 10.0.0.1")
+    r.probed(.Some(12.0))
+    assert r.e.tunnels[0].run.health == Health.Good { ms: 12.0 }
+    r.pass(20)
+    for _ in 0..2 {
+        r.probed(.None)
+        assert r.e.tunnels[0].run.health is .Failing
+        r.pass(5)
+    }
+    let _ = r.did()
+    r.probed(.None)
+    assert same(r.did(), "term 7")
+    r.on(.Exited { conn: 1, code: 0 })
+    assert r.e.tunnels[0].attempt == 1 && r.e.tunnels[0].phase is .Reconnecting { .. }
+    assert r.did().contains("record \"unresponsive\"")
+}
+
+test "a target that never answers doesn't restart a good tunnel" {
+    let r = up(true)
+    for _ in 0..4 { r.pass(5); r.probed(.None) }
+    assert r.did().filter({ x => x.starts_with("term") }).is_empty()
+    assert r.e.tunnels[0].run.probe_at is .None
+}
+
+test "sleep pauses reconnects and waking retries" {
+    let r = up(true)
+    r.on(.Sleep)
+    r.on(.Exited { conn: 1, code: 1 })
+    r.pass(300)
+    assert r.did().filter({ x => x == "prepare a" || x.starts_with("notify") }).is_empty()
+    assert r.e.wakes_at() is .None
+    r.on(.Wake)
+    r.pass(3)
+    assert r.did().contains("prepare a")
+}
+
+test "offline waits for the network" {
+    let r = up(true)
+    r.on(.Network { available: true, signature: "en0=10.1.1.2" })
+    r.on(.Network { available: false, signature: "" })
+    r.on(.Exited { conn: 1, code: 1 })
+    r.pass(30)
+    assert !r.did().contains("prepare a")
+    r.on(.Network { available: true, signature: "en0=10.1.1.2" })
+    assert r.did().contains("prepare a")
+}
+
+test "switching networks looks at the tunnel soon" {
+    let r = up(true)
+    r.on(.Network { available: true, signature: "en0=10.1.1.2" })
+    r.pass(5)
+    r.probed(.Some(3.0))
+    let _ = r.did()
+    r.on(.Network { available: true, signature: "en0=192.168.0.9" })
+    r.pass(3)
+    assert same(r.did(), "probe 10.0.0.1")
+}
+
+test "quitting stops every tunnel and saves it" {
+    let r = up(true)
+    r.pass(2)
+    r.on(.Quit)
+    assert same(r.did(), "record \"quit\"; term 7")
+    assert !r.e.done(r.at())
+    r.on(.Exited { conn: 1, code: 0 })
+    assert r.did().is_empty() && r.e.done(r.at())
+}
+
+test "routes are added once the tunnel is up, and taken away" {
+    let r = rig(false)
+    r.e.config.servers[0].static_routes = ["10.20.0.0/16".clone(), "bad".clone()].to_vec()
+    r.on(.Connect { id: "a" })
+    r.launch(7)
+    r.say("Using interface ppp4\nTunnel is up and running")
+    assert r.did().contains("routes 10.20.0.0/16")
+    r.on(.Routed { conn: 1, cidr: "10.20.0.0/16", iface: "ppp4", problem: "" })
+    r.on(.Disconnect { id: "a" })
+    r.on(.Exited { conn: 1, code: 0 })
+    assert r.did().contains("unroute 10.20.0.0/16")
+}
+
+test "the next deadline is never missed or in the past for long" {
+    let r = up(true)
+    for _ in 0..40 {
+        let .Some(at) = r.e.wakes_at() else { break }
+        assert at > r.now - 1_000_000_000
+        r.now = std.num.max(at, r.now)
+        let t = r.at()
+        r.e.tick(t, { _ => .Some((1u32, 1u32)) })
+        for f in r.did() { if f.starts_with("probe") { r.probed(.Some(1.0)) } }
+    }
+}

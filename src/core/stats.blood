@@ -1,0 +1,88 @@
+/// Finished connections, kept in stats.json for the last 90 days.
+namespace fortibar
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum End {
+    /// Disconnected by the user, or by switching servers.
+    User
+    Dropped
+    /// Stopped by the health check.
+    Unresponsive
+    Quit
+}
+
+@derive(std.Json, std.Eq)
+pub struct Session {
+    @std.Json(rename: "serverID") pub server_id: str
+    @std.Json(rename: "serverName") pub server_name: str
+    /// RFC 3339 in UTC, as Swift's `.iso8601` writes them.
+    pub start: str
+    pub end: str
+    @std.Json(rename: "rxBytes") pub rx: u64
+    @std.Json(rename: "txBytes") pub tx: u64
+    @std.Json(rename: "endedBy") pub by: End
+}
+
+@derive(std.Eq)
+pub struct Summary { pub id: str, pub name: str, pub seconds: i64, pub sessions: u64, pub interruptions: u64, pub rx: u64, pub tx: u64, pub daily: Vec<i64> }
+
+priv const DAY: i64 = 86400
+priv const KEEP_DAYS: i64 = 90
+priv const MOST: u64 = 2000
+
+pub fn iso(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 }) }
+
+/// Seconds since 1970, or 0 for text that isn't a date.
+pub fn from_iso(s: str) -> i64 { if (try std.time.parse_rfc3339(s)) is .Ok(t) { t.ns / 1_000_000_000 } else { 0 } }
+
+pub fn parse_sessions(text: str) -> Vec<Session> { std.json.decode<Vec<Session>>(text) ?? [] }
+
+/// `all` with `s` added, without what is too old. A connection under a second is noise.
+pub fn with_session(move all: Vec<Session>, move s: Session, now: i64) -> Vec<Session> {
+    if from_iso(s.end) - from_iso(s.start) >= 1 { all.push(s) }
+    let kept = all.filter { x => from_iso(x.end) >= now - KEEP_DAYS * DAY }
+    if kept.len() > MOST { kept.slice(kept.len() - MOST, kept.len()) } else { kept }
+}
+
+/// The last `days` calendar days per server, the longest connected first. `offset` is the time zone in
+/// seconds. Time is split across days; traffic and interruptions count in full.
+/// shortcut: one offset for the whole window, so a day is an hour off in the week the clocks change.
+pub fn summaries(all: Vec<Session>, days: u64, now: i64, offset: i64) -> Vec<Summary> {
+    let today = (now + offset) / DAY * DAY - offset
+    let first = today - (days.to_i64() - 1) * DAY
+    let out: Vec<Summary> = []
+    for s in all {
+        let (start, end) = (from_iso(s.start), from_iso(s.end))
+        if end <= first || start > now { continue }
+        let i = out.find_index({ x => x.id == s.server_id }) ?? out.len()
+        if i == out.len() { out.push(Summary { id: s.server_id.clone(), name: "", seconds: 0, sessions: 0, interruptions: 0, rx: 0, tx: 0, daily: Vec.filled(days, 0) }) }
+        // The newest name wins: the profile may have been renamed.
+        out[i].name = s.server_name.clone()
+        out[i].sessions += 1
+        if s.by is .Dropped | .Unresponsive { out[i].interruptions += 1 }
+        out[i].rx += s.rx
+        out[i].tx += s.tx
+        for d in 0..days {
+            let day = first + d.to_i64() * DAY
+            let part = std.num.min(end, day + DAY) - std.num.max(start, day)
+            if part > 0 { out[i].daily[d] += part; out[i].seconds += part }
+        }
+    }
+    out.sort_by({ (a: Summary, b: Summary) -> Ordering => b.seconds.cmp(a.seconds) })
+    out
+}
+
+/// "26 h 5 min".
+pub fn duration_text(seconds: i64) -> str {
+    let m = seconds / 60
+    if m < 60 { "$m min" } else { "${m / 60} h ${m % 60} min" }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "01:02:03".
+pub fn clock_text(seconds: i64) -> str {
+    let s = std.num.max(seconds, 0)
+    "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}"
+}

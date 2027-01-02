@@ -1,0 +1,33 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "credentials"
+      url: "https://github.com/msalexms/blood-credentials.git"
+      version: "0.1.2"
+      ref: "refs/tags/v0.1.2"
+      commit: "e2dae6f6e96275286c294624b8ac251fbca00cf4"
+      hash: "blake3:e0e747057dff86c9035b939af0ffd62eb9c41c8b216623f2d0e5357ead6d52c6"
+      caps: [.Env, .Net, .Random]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "menubar"
+      url: "https://github.com/lucilu1320/blood-menubar.git"
+      version: "0.10.1"
+      ref: "refs/tags/v0.10.1"
+      commit: "b7691e3c886e8642cd6aee99ee0004b35935f0ef"
+      hash: "blake3:087435eb2a74ae158737afba31e636be1744cc4da970d669d4c014f2777a044c"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "objc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:ba7b599f58e58af6bf56a669476e8a160f5ea7ab7685b828e93a68da51b691fc"
+      path: "pkg/objc"
+      allow_ffi: true
+    }
+  ]
+}

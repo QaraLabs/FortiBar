@@ -1,0 +1,19 @@
+/// FortiBar without a VPN, for `sim/check.sh` and for trying the menu: a server with a short id has the password
+/// "secret", and `$FORTIBAR_HELPER` runs in place of the root helper. Give it a `HOME` of its own.
+namespace fortibar.sim
+
+layer AnyPassword: fortibar.Vault {
+    fn read(id: str) -> str { if id.len() < 8 { "secret" } else { "" } }
+    fn save(id: str, password: str) -> bool { true }
+    fn forget(id: str) {}
+    fn known(ids: Vec<str>) -> Vec<str> { ids.filter { id => id.len() < 8 } }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { fortibar.System, AnyPassword, std.sys.Host } {
+        let helper = std.sys.Env.var("FORTIBAR_HELPER") ?? ""
+        let home = fortibar.Home { paths: fortibar.home_paths(), helper: fortibar.Helper { command: ["/bin/sh".clone(), helper].to_vec() } }
+        let args = std.os.args()
+        if fortibar.is_command(args) { fortibar.run_command(home, args) } else { fortibar.run_app(home)? }
+    }
+}
